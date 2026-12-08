@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { BridgeTransport } from '../transport'
+import { BridgeTimeoutError, BridgeTransport } from '../transport'
 import { bytesToBase64 } from '../serialize'
 import type { BridgeDescriptor } from '../types'
 
@@ -29,6 +29,29 @@ function createStatusFetch(status: number, payload: unknown = {}) {
       status,
       json: async () => payload,
     } as unknown as Response
+  }) as unknown as typeof fetch
+}
+
+/**
+ * 构造一个「一直挂到 signal 被中止」的假 fetch，
+ * 用来复现真实的超时中止（而不是手工抛一个超时异常）。
+ */
+function createHangingFetch() {
+  return vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    await new Promise((_resolve, reject) => {
+      const signal = init?.signal
+      if (!signal) return
+      const fail = (): void => {
+        const reason = (signal as { reason?: unknown }).reason
+        reject(reason instanceof Error ? reason : new DOMException('aborted', 'AbortError'))
+      }
+      if (signal.aborted) {
+        fail()
+        return
+      }
+      signal.addEventListener('abort', fail)
+    })
+    throw new Error('unreachable')
   }) as unknown as typeof fetch
 }
 
@@ -303,6 +326,75 @@ describe('BridgeTransport.invoke', () => {
   })
 })
 
+describe('BridgeTransport 超时处理', () => {
+  it('invoke 超时时抛出超时错误，不重试也不使描述信息失效', async () => {
+    const invalidate = vi.fn()
+    const fetchImpl = createHangingFetch()
+    const transport = new BridgeTransport({
+      resolveDescriptor: async () => DESCRIPTOR,
+      fetchImpl,
+      invalidate,
+      timeoutMs: 20,
+    })
+
+    const error = await transport.invoke('write_file').catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(BridgeTimeoutError)
+    expect((error as Error).name).toBe('BridgeTimeoutError')
+    expect((error as Error).message).toContain('write_file')
+    expect((error as Error).message).toMatch(/超时（20ms）/)
+    // 超时不得触发「失效 + 重发现 + 重试」——写命令不能跑第二遍。
+    expect(invalidate).not.toHaveBeenCalled()
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('没有 AbortSignal.timeout 时（手写 AbortController）超时同样不重试', async () => {
+    const original = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout')
+    Object.defineProperty(AbortSignal, 'timeout', { value: undefined, configurable: true })
+    try {
+      const invalidate = vi.fn()
+      const fetchImpl = createHangingFetch()
+      const transport = new BridgeTransport({
+        resolveDescriptor: async () => DESCRIPTOR,
+        fetchImpl,
+        invalidate,
+        timeoutMs: 20,
+      })
+
+      const error = await transport.invoke('write_file').catch((e: unknown) => e)
+
+      expect(error).toBeInstanceOf(BridgeTimeoutError)
+      expect((error as Error).message).toMatch(/超时（20ms）/)
+      expect(invalidate).not.toHaveBeenCalled()
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      if (original) {
+        Object.defineProperty(AbortSignal, 'timeout', original)
+      } else {
+        delete (AbortSignal as unknown as Record<string, unknown>).timeout
+      }
+    }
+  })
+
+  it('pollEvents 超时时抛出超时错误，同样不重试', async () => {
+    const invalidate = vi.fn()
+    const fetchImpl = createHangingFetch()
+    const transport = new BridgeTransport({
+      resolveDescriptor: async () => DESCRIPTOR,
+      fetchImpl,
+      invalidate,
+      timeoutMs: 20,
+    })
+
+    const error = await transport.pollEvents(0).catch((e: unknown) => e)
+
+    expect(error).toBeInstanceOf(BridgeTimeoutError)
+    expect((error as Error).message).toMatch(/超时（20ms）/)
+    expect(invalidate).not.toHaveBeenCalled()
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('BridgeTransport.startEventPolling', () => {
   it('轮询并投递事件，直到停止', async () => {
     vi.useFakeTimers()
@@ -403,6 +495,50 @@ describe('BridgeTransport.startEventPolling', () => {
       await vi.advanceTimersByTimeAsync(1000)
 
       expect(warn).toHaveBeenCalledTimes(1)
+      stop()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('dropped 大于 0 时告警一次，恢复后不再告警', async () => {
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      // 依次：丢弃 3 条 → 正常 → 正常 → 再丢弃 5 条。
+      const droppedSequence = [3, 0, 0, 5]
+      let tick = 0
+      const fetchImpl = vi.fn(async () => {
+        const dropped = droppedSequence[Math.min(tick, droppedSequence.length - 1)]
+        tick += 1
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ cursor: tick, dropped, events: [] }),
+        } as unknown as Response
+      }) as unknown as typeof fetch
+
+      const transport = new BridgeTransport({
+        resolveDescriptor: async () => DESCRIPTOR,
+        fetchImpl,
+      })
+      const stop = transport.startEventPolling(() => undefined, 1000)
+
+      // 第一跳丢弃了 3 条：告警一次。
+      await vi.advanceTimersByTimeAsync(0)
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(String(warn.mock.calls[0][0])).toContain('3')
+
+      // 恢复正常：不再告警。
+      await vi.advanceTimersByTimeAsync(1000)
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(warn).toHaveBeenCalledTimes(1)
+
+      // 再次溢出：恢复之后允许再次告警。
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(warn).toHaveBeenCalledTimes(2)
+      expect(String(warn.mock.calls[1][0])).toContain('5')
+
       stop()
     } finally {
       vi.useRealTimers()

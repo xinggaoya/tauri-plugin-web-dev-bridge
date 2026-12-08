@@ -44,6 +44,28 @@ export class BridgeNetworkError extends Error {
   }
 }
 
+/**
+ * 请求超时（被 `AbortSignal` 中止）时抛出的异常。
+ *
+ * 与 `BridgeNetworkError` **刻意分开**：超时只说明「客户端等不下去了」，
+ * 并不代表桥不可达——命令很可能仍在 Rust 侧继续执行。
+ * 因此超时**不会**让描述信息失效、**不会**触发重发现与重试，
+ * 否则同一条写命令会被执行两遍。
+ */
+export class BridgeTimeoutError extends Error {
+  /** 超时阈值（毫秒）。 */
+  readonly timeoutMs: number
+  /** 原始异常。 */
+  readonly originalError: unknown
+
+  constructor(message: string, timeoutMs: number, originalError?: unknown) {
+    super(message)
+    this.name = 'BridgeTimeoutError'
+    this.timeoutMs = timeoutMs
+    this.originalError = originalError
+  }
+}
+
 /** 传输层的构造参数。 */
 export interface BridgeTransportOptions {
   /** 解析桥的描述信息（由 `index.ts` 负责缓存与失效）。 */
@@ -69,12 +91,38 @@ function describeError(error: unknown): string {
   return String(error)
 }
 
+/** 取异常的 `name`（`DOMException` 在部分环境里不是 `Error` 的子类）。 */
+function errorName(error: unknown): string {
+  if (!error || typeof error !== 'object') return ''
+  const name = (error as { name?: unknown }).name
+  return typeof name === 'string' ? name : ''
+}
+
+/**
+ * 判断异常是否来自「超时中止」。
+ *
+ * - `AbortSignal.timeout()` 触发时，`fetch` 拒绝的异常 `name` 为 `TimeoutError`；
+ * - 手写 `AbortController.abort()` 触发时，`name` 为 `AbortError`。
+ *
+ * 另有一种实现只把 signal 标记为 aborted、抛出的却是通用网络异常，
+ * 因此再兜底检查一次 signal 状态——这个 signal 只有我们自己的超时定时器会中止它。
+ */
+function isAbortError(error: unknown, signal: AbortSignal | undefined): boolean {
+  const name = errorName(error)
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  return Boolean(signal?.aborted)
+}
+
 /**
  * 判断错误是否意味着「缓存的描述信息已经失效」。
  *
  * 桥重启后端口与 token 都会变，此时必须丢掉旧描述信息重新发现一次。
+ *
+ * 超时**不算**失效：桥可能完全正常，只是这次请求太慢。
+ * 重试会让仍在执行的写命令跑第二遍。
  */
 function isStaleDescriptorError(error: unknown): boolean {
+  if (error instanceof BridgeTimeoutError) return false
   if (error instanceof BridgeNetworkError) return true
   if (error instanceof BridgeHttpError) return error.status === 401 || error.status === 403
   return false
@@ -200,6 +248,14 @@ export class BridgeTransport {
         signal: timeout.signal,
       })
     } catch (error) {
+      if (isAbortError(error, timeout.signal)) {
+        throw new BridgeTimeoutError(
+          `[web-dev-bridge] 命令 ${cmd} 超时（${this.timeoutMs}ms）后中止：` +
+            `请求可能仍在后端执行，请勿盲目重试。`,
+          this.timeoutMs,
+          error,
+        )
+      }
       throw new BridgeNetworkError(
         `[web-dev-bridge] 命令 ${cmd} 请求失败：${describeError(error)}`,
         error,
@@ -250,6 +306,13 @@ export class BridgeTransport {
         signal: timeout.signal,
       })
     } catch (error) {
+      if (isAbortError(error, timeout.signal)) {
+        throw new BridgeTimeoutError(
+          `[web-dev-bridge] 拉取事件超时（${this.timeoutMs}ms）后中止。`,
+          this.timeoutMs,
+          error,
+        )
+      }
       throw new BridgeNetworkError(`[web-dev-bridge] 拉取事件失败：${describeError(error)}`, error)
     } finally {
       timeout.clear()
@@ -314,6 +377,7 @@ export class BridgeTransport {
     let stopped = false
     let paused = false
     let warned = false
+    let droppedWarned = false
     let timer: ReturnType<typeof setTimeout> | null = null
 
     const isHidden = (): boolean => {
@@ -336,6 +400,19 @@ export class BridgeTransport {
       try {
         const result = await this.pollEvents(cursor)
         cursor = result.cursor
+        if (result.dropped > 0) {
+          // 队列溢出意味着**有事件被丢了**——必须让人看得见。
+          // 与「连续失败只告警一次」同一套闩锁规则：溢出期间只告警一次，
+          // 恢复到 `dropped === 0` 之后允许再次告警。
+          if (!droppedWarned) {
+            droppedWarned = true
+            console.warn(
+              `[web-dev-bridge] 事件轮询丢弃了 ${result.dropped} 条事件（桥侧队列溢出）。`,
+            )
+          }
+        } else {
+          droppedWarned = false
+        }
         for (const event of result.events) {
           listener(event)
         }

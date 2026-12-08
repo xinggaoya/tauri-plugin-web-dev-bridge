@@ -24,6 +24,21 @@ export declare class BridgeNetworkError extends Error {
     readonly originalError: unknown;
     constructor(message: string, originalError?: unknown);
 }
+/**
+ * 请求超时（被 `AbortSignal` 中止）时抛出的异常。
+ *
+ * 与 `BridgeNetworkError` **刻意分开**：超时只说明「客户端等不下去了」，
+ * 并不代表桥不可达——命令很可能仍在 Rust 侧继续执行。
+ * 因此超时**不会**让描述信息失效、**不会**触发重发现与重试，
+ * 否则同一条写命令会被执行两遍。
+ */
+export declare class BridgeTimeoutError extends Error {
+    /** 超时阈值（毫秒）。 */
+    readonly timeoutMs: number;
+    /** 原始异常。 */
+    readonly originalError: unknown;
+    constructor(message: string, timeoutMs: number, originalError?: unknown);
+}
 /** 传输层的构造参数。 */
 export interface BridgeTransportOptions {
     /** 解析桥的描述信息（由 `index.ts` 负责缓存与失效）。 */

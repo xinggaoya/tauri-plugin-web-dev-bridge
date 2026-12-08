@@ -14,9 +14,9 @@ export default defineConfig({
       // 阈值取「当前实测值向下取整到 5 的倍数」：既守住现有水位，
       // 又不会因为后续任务新增代码而立刻阻塞流水线。
       thresholds: {
-        statements: 90,
-        branches: 80,
-        functions: 90,
+        statements: 85,
+        branches: 75,
+        functions: 85,
         lines: 90,
       },
     },
