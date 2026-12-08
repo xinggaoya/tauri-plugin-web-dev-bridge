@@ -1,6 +1,6 @@
 [package]
 name = "tauri-plugin-web-dev-bridge"
-version = "0.1.0"
+version = "0.2.0"
 description = "把运行中的 Tauri v2 应用的真实 IPC 暴露给普通浏览器，用于网页调试与浏览器自动化测试。"
 authors = ["XingGao"]
 license = "MIT"
@@ -11,11 +11,14 @@ readme = "README.md"
 keywords = ["tauri", "devtools", "browser", "automation", "debug"]
 categories = ["development-tools::debugging"]
 edition = "2021"
-rust-version = "1.77.2"
+# MSRV 跟随实际解析到的 tauri 版本：`tauri = "2.10"` 当前解析到 2.13.0，
+# 而 2.13.0 自身要求 `rust-version = "1.92"`（2.11.5 只要 1.77.2）。
+# 写一个比它低的值会让依赖方在 1.9x 上编译失败，因此这里取实际下限。
+rust-version = "1.92"
 
 [lib]
 name = "tauri_plugin_web_dev_bridge"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 # 本插件以 path 依赖方式被主工程引用，同时保持独立 workspace 根，
 # 便于后续单独发版（crates.io / npm）。

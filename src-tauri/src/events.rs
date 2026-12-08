@@ -58,6 +58,13 @@ pub(crate) const MAX_EVENT_NAME_LEN: usize = 200;
 /// `clientId` 长度上限（字符数）。与协议契约一致。
 pub(crate) const MAX_CLIENT_ID_LEN: usize = 64;
 
+/// 客户端正处于 SSE 流模式时的错误文案（**线路契约**，逐字固定）。
+///
+/// 事件层（[`EventRegistry::poll`]）与 HTTP 层（`server.rs` 的 409 响应）必须用
+/// **同一个**常量：文案一旦分叉，409 就会静默退化成 400，
+/// 前端的「409 → 停止轮询」就变成了无限轮询。
+pub(crate) const STREAMING_ERROR: &str = "client is streaming";
+
 /// 客户端空闲多久后被清扫淘汰（默认）。
 const DEFAULT_CLIENT_TTL: Duration = Duration::from_secs(300);
 
@@ -617,7 +624,7 @@ impl<R: Runtime> EventRegistry<R> {
         let now = self.now_ms();
         let client = self.ensure_client(&mut state, client_id, now);
         if client.mode == Some(ClientMode::Stream) {
-            return Err("client is streaming".to_string());
+            return Err(STREAMING_ERROR.to_string());
         }
         client.mode = Some(ClientMode::Poll);
         client.last_seen_ms = now;
@@ -1744,7 +1751,11 @@ mod tests {
         let registry = EventRegistry::new(app.handle().clone());
 
         registry.claim_stream("client-a").expect("认领流");
-        assert!(registry.poll("client-a", 0).is_err());
+        let error = registry
+            .poll("client-a", 0)
+            .expect_err("流模式下轮询必须失败");
+        // 错误文案是**线路契约**：必须与 HTTP 层（`server.rs` 的 409）用的是同一个常量。
+        assert_eq!(error, super::STREAMING_ERROR);
 
         registry.release_stream("client-a");
         registry.poll("client-a", 0).expect("释放后可以轮询");

@@ -9,9 +9,47 @@ permissions:
   contents: read
 
 jobs:
+  # 打 tag 之前先确认：tag 里的版本号与两处版本声明**完全一致**。
+  # 不一致就发布，会出现「npm 是 0.2.0、crates.io 是 0.1.0」这种没法回滚的局面。
+  check-version:
+    name: 校验版本一致性
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 校验 tag 与 package.json / Cargo.toml 的版本一致
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # tag 形如 v0.2.0 → 0.2.0
+          TAG_VERSION="${TAG#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)"
+
+          echo "tag=$TAG_VERSION package.json=$PKG_VERSION Cargo.toml=$CARGO_VERSION"
+
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::tag ($TAG_VERSION) 与 package.json ($PKG_VERSION) 的版本不一致"
+            exit 1
+          fi
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+            echo "::error::tag ($TAG_VERSION) 与 src-tauri/Cargo.toml ($CARGO_VERSION) 的版本不一致"
+            exit 1
+          fi
+
   publish-crate:
     name: 发布到 crates.io
     runs-on: ubuntu-latest
+    needs: check-version
     steps:
       # 注意：job 级的 `if` 不支持 `secrets` context（可用的是 github/needs/vars/inputs），
       # 因此「是否配置了凭据」只能在 step 里判断。
@@ -58,6 +96,11 @@ jobs:
   publish-npm:
     name: 发布到 npm
     runs-on: ubuntu-latest
+    needs: check-version
+    # --provenance 需要 OIDC：id-token 用来向 npm 证明「这次发布是这条流水线做的」。
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: 检查发布凭据
         id: check
@@ -87,12 +130,23 @@ jobs:
         if: steps.check.outputs.configured == 'true'
         run: pnpm install --frozen-lockfile
 
-      - name: 构建产物
+      # 发布前把前端也过一遍：类型、测试、覆盖率、格式、产物同步。
+      # npm 包里带的就是 dist/，产物不同步等于发布了一个坏包。
+      - name: 发布前校验
         if: steps.check.outputs.configured == 'true'
-        run: pnpm run build
+        run: |
+          pnpm type-check
+          pnpm test
+          pnpm test:coverage
+          pnpm exec prettier --check "**/*.{ts,json}"
+          pnpm run build
+          if ! git diff --exit-code -- dist; then
+            echo "::error::dist/ 与 src/ 不同步，请执行 pnpm run build 后提交产物"
+            exit 1
+          fi
 
       - name: 发布
         if: steps.check.outputs.configured == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: pnpm publish --access public --no-git-checks
+        run: pnpm publish --access public --no-git-checks --provenance

@@ -4,7 +4,7 @@
 
 **让普通浏览器直连运行中的 Tauri v2 应用，拿到真实数据。**
 
-[English](./README.en.md) · [文档](./docs) · [问题反馈](https://github.com/xinggaoya/tauri-plugin-web-dev-bridge/issues)
+[English](./README.en.md) · [协议契约](./docs/protocol.md) · [兼容性](./docs/compatibility.md) · [架构](./docs/architecture.md) · [问题反馈](https://github.com/xinggaoya/tauri-plugin-web-dev-bridge/issues)
 
 [![CI](https://github.com/xinggaoya/tauri-plugin-web-dev-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/xinggaoya/tauri-plugin-web-dev-bridge/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/tauri-plugin-web-dev-bridge.svg)](https://crates.io/crates/tauri-plugin-web-dev-bridge)
@@ -71,6 +71,8 @@ Tauri v2 把两个关键 API 做成了公开的：
 - **AI 自动化友好**：事件用**短轮询**而非长连接，自动化工具的 *networkidle* 判定能正常达成
   （实测 `agent-browser open` 从挂起 >300s 降到约 1.1s）。
 - **按标签页隔离**：每个浏览器上下文有独立的监听器与事件队列，多标签页互不串扰。
+- **带鉴权**：默认要求 `X-Bridge-Token`，令牌每次启动重新生成。
+- **支持 Channel 与二进制**：Rust → 前端的 `Channel` 推送可用；二进制响应以 base64 信封透传。
 - **可 curl**：桥的 HTTP 接口是一等公民，命令行调试同样顺手。
 - **dev-only**：release 构建自动跳过；HTTP 服务只监听 `127.0.0.1`。
 
@@ -80,7 +82,7 @@ Tauri v2 把两个关键 API 做成了公开的：
 
 ```toml
 [dependencies]
-tauri-plugin-web-dev-bridge = "0.1"
+tauri-plugin-web-dev-bridge = "0.2"
 ```
 
 <details>
@@ -88,7 +90,7 @@ tauri-plugin-web-dev-bridge = "0.1"
 
 ```toml
 [dependencies]
-tauri-plugin-web-dev-bridge = { git = "https://github.com/xinggaoya/tauri-plugin-web-dev-bridge", tag = "v0.1.0" }
+tauri-plugin-web-dev-bridge = { git = "https://github.com/xinggaoya/tauri-plugin-web-dev-bridge", tag = "v0.2.0" }
 ```
 
 </details>
@@ -106,7 +108,7 @@ npm install tauri-plugin-web-dev-bridge
 <summary>从 Git 依赖（想用未发布版本时）</summary>
 
 ```bash
-npm i "git+https://github.com/xinggaoya/tauri-plugin-web-dev-bridge.git#v0.1.0"
+npm i "git+https://github.com/xinggaoya/tauri-plugin-web-dev-bridge.git#v0.2.0"
 ```
 
 > ⚠️ **请务必写 `git+https://`，不要写 `github:owner/repo`**。
@@ -135,7 +137,10 @@ tauri::Builder::default()
     .setup(|app| {
         // 桥需要 App<Wry> 才能取到 invoke_key（Tauri 仅在桌面运行时公开该 API），
         // 因此启动动作放在应用自己的 setup 钩子里——此时窗口/webview 已创建完毕。
-        tauri_plugin_web_dev_bridge::start(app)?;
+        match tauri_plugin_web_dev_bridge::start(app)? {
+            None => log::info!("web-dev-bridge 已禁用"),
+            Some(handle) => log::info!("web-dev-bridge 已启动：{}", handle.url),
+        }
         Ok(())
     })
     .run(tauri::generate_context!())
@@ -145,6 +150,15 @@ tauri::Builder::default()
 > 一是 `invoke_key` 只在 `App<Wry>` 上公开（`AppHandle` 上没有）；
 > 二是 Tauri 的顺序是「先 `initialize_plugins`，再建窗口，最后跑应用 `setup`」，
 > 只有应用 `setup` 执行时 webview 才存在。
+
+`start()` 的返回类型是 `Result<Option<BridgeHandle>, BridgeError>`：
+
+- `Ok(None)`：桥被禁用（release 构建默认如此）；
+- `Ok(Some(handle))`：启动成功，`handle` 里有 `port` / `url` / `token` / `descriptor_path`；
+- `Err(error)`：插件未注册 / 重复启动 / 端口绑定失败 / 描述文件写失败（四类）。
+
+> **v0.1.x 的写法 `start(app)?;` 仍然能编译**，但端口与令牌拿不到了。
+> 需要它们时请改成上面的 `match` 写法。
 
 ### 2. 前端挂载前安装 shim
 
@@ -160,7 +174,8 @@ installWebDevBridge() // 在 Tauri 环境下是空操作
 ### 3. 让 dev server 能发现桥的端口
 
 Rust 侧默认监听 `6222`，端口被占用时自动退化为随机端口。
-为了在随机端口下也能零配置发现，Rust 侧会把 `{ port, pid, url }` 写到
+为了在随机端口下也能零配置发现，Rust 侧会把
+`{ port, pid, url, token, app, startedAt }` 写到
 `<系统临时目录>/tauri-web-dev-bridge.json`。
 
 vite 插件负责把这个文件以**同源 JSON** 暴露出来（没有跨域问题）：
@@ -175,6 +190,7 @@ export default defineConfig({
 ```
 
 前端会依次尝试：显式 `baseUrl`/`port` → 同源发现路由 → 兜底探测 `6222`。
+显式指定了 `port` 而探测失败时**不会回退**（避免把请求打到别的服务上）。
 
 ### 4. 跑起来
 
@@ -192,30 +208,38 @@ pnpm tauri dev      # 桌面应用 + vite dev server 一起起来
 | 方法 | 默认值 | 说明 |
 | --- | --- | --- |
 | `port(u16)` | `6222` | 监听端口；`0` 表示由系统分配。被占用时自动退化为随机端口 |
-| `enabled(bool)` | `cfg!(debug_assertions)` | release 构建默认关闭 |
+| `enabled(bool)` | `cfg!(debug_assertions)` | release 构建默认关闭；**`enabled(true)` 会强制打开** |
 | `allow_origin(String)` | `"*"` | `Access-Control-Allow-Origin` |
-| `descriptor_path(PathBuf)` | `<temp>/tauri-web-dev-bridge.json` | 描述文件路径 |
+| `descriptor_path(PathBuf)` | `<temp>/tauri-web-dev-bridge.json` | 描述文件路径（`WEB_DEV_BRIDGE_DESCRIPTOR` 优先级更高） |
 | `webview_label(String)` | `"main"` | 承载 IPC 的 webview 标签 |
 | `timeout(Duration)` | `30s` | 单次 IPC 调用超时 |
+| `require_token(bool)` | `true` | 是否要求携带鉴权令牌（**关掉有风险**，见 [安全模型](#安全模型)） |
+
+所有配置都有对应的公开 getter：`config().port()` / `.enabled()` / `.allow_origin()` /
+`.descriptor_path()` / `.webview_label()` / `.timeout()` / `.require_token()`。
 
 ### 前端：`installWebDevBridge(options?)`
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `baseUrl` | – | 显式指定桥的基地址 |
-| `port` | – | 显式指定桥的端口 |
+| `port` | – | 显式指定桥的端口（探测失败**不回退**） |
 | `windowLabel` | `"main"` | `Window.getCurrent()` 返回的标签 |
+| `webviewLabel` | 同 `windowLabel` | 承载 IPC 的 webview 标签（`metadata.currentWebview.label`） |
 | `events` | `true` | 是否订阅事件流 |
 | `eventPollIntervalMs` | `1000` | 事件轮询间隔（毫秒） |
 | `discoveryRoute` | `/__tauri_dev_bridge__/info` | 同源发现路由 |
 | `fallbackPort` | `6222` | 兜底探测端口 |
 | `timeoutMs` | `15000` | 等待桥就绪的最长时间 |
+| `probeTimeoutMs` | `5000` | 探活（`GET /health`）超时 |
+| `invokeTimeoutMs` | `35000` | 单次命令调用超时 |
+| `token` | 描述文件里的 `token` | 显式指定鉴权令牌 |
 
 返回值是一个句柄：
 
 ```ts
 const handle = installWebDevBridge()
-await handle.ready() // 等待桥就绪，返回 { port, pid, url }
+await handle.ready() // 等待桥就绪，返回 { port, pid, url, token, app, startedAt }
 handle.dispose()     // 拆除 shim（主要用于测试）
 ```
 
@@ -223,30 +247,61 @@ handle.dispose()     // 拆除 shim（主要用于测试）
 
 ## HTTP 接口
 
-桥的接口本身也是一等公民，可以直接用 `curl` 调试：
+桥的接口本身也是一等公民，可以直接用 `curl` 调试。
+完整契约见 **[docs/protocol.md](./docs/protocol.md)**。
+
+**令牌在描述文件里**（每次启动重新生成，Unix 权限 `0600`，原子写，应用退出时删除）。
+因此 `curl` 要**先从描述文件取令牌**：
 
 ```bash
-# 健康检查
-curl http://127.0.0.1:6222/health
+# 描述文件路径（环境变量优先）
+DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-$TMPDIR/tauri-web-dev-bridge.json}"
+
+# 取地址与令牌
+URL=$(jq -r .url "$DESC")
+TOKEN=$(jq -r .token "$DESC")
+
+# 健康检查（免令牌）
+curl "$URL/health"
 
 # 调用一个真实后端命令
-curl -X POST http://127.0.0.1:6222/invoke \
+curl -X POST "$URL/invoke" \
   -H 'Content-Type: application/json' \
+  -H "X-Bridge-Token: $TOKEN" \
   -d '{"cmd":"db_get_app_config","args":{}}'
 
 # 拉取自游标之后的事件（短轮询，与浏览器侧同款）
-curl "http://127.0.0.1:6222/events?client=my-client&since=0"
+curl -H "X-Bridge-Token: $TOKEN" "$URL/events?client=my-client&since=0"
 
 # 订阅事件流（SSE 辅助通道，主要给命令行调试用）
-curl -N "http://127.0.0.1:6222/events/stream?client=my-client"
+curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
 ```
+
+> **Windows / PowerShell**：
+>
+> ```powershell
+> $desc = if ($env:WEB_DEV_BRIDGE_DESCRIPTOR) { $env:WEB_DEV_BRIDGE_DESCRIPTOR } else { Join-Path $env:TEMP "tauri-web-dev-bridge.json" }
+> $info = Get-Content $desc -Raw | ConvertFrom-Json
+> $headers = @{ "X-Bridge-Token" = $info.token }
+> Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post -Headers $headers `
+>   -ContentType "application/json" -Body (@{ cmd = "db_get_app_config"; args = @{} } | ConvertTo-Json)
+> ```
+>
+> **没有 `jq` 时**（Windows 上很常见）可以用 Node 取：
+> `TOKEN=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token)" "$DESC")`。
 
 `POST /invoke` 的响应信封：
 
 ```json
 { "ok": true, "data": { "...": "..." } }
+{ "ok": true, "data": "AQID", "encoding": "base64" }
 { "ok": false, "error": "命令错误信息" }
 ```
+
+- HTTP `200` 只表示「桥正常」，**业务成败看 `ok`**；
+- `encoding: "base64"` 表示 `data` 是 base64 编码的原始字节（Rust 侧返回 `InvokeResponseBody::Raw`）；
+- **JSON 键序不保证**（HTTP 层错误体手拼为 `{"ok":false,"error":"..."}`，
+  命令级失败走 serde 的字母序），解析时只依赖字段名。
 
 ## 事件
 
@@ -262,6 +317,44 @@ curl -N "http://127.0.0.1:6222/events/stream?client=my-client"
 { event: 'traffic-data', id: 1234, payload: { ... } }
 ```
 
+### 订阅目标（`target`）
+
+`target` 会**透传**给桥，桥按目标注册真实的 Rust 监听器：
+
+| `target.kind` | 语义 |
+| --- | --- |
+| `Any`（默认） | 全收：`App` + 每个**视图窗口**的 `Window` / `Webview` / `WebviewWindow`（同一次 emit 去重；窗口创建后补齐） |
+| `App` | 应用级（`app.emit` / `emit_to(App, ...)`） |
+| `Window` | 承载窗口（label） |
+| `Webview` | 视图（label） |
+| `WebviewWindow` | 视图窗口（label） |
+| `AnyLabel` | 标签匹配到的全部目标 |
+
+> **独立窗口（非视图窗口）与子 webview 需要 tauri 的 `unstable` 特性，本插件没有开启**
+> （开启会通过 feature unification 影响消费方）。这两类目标会返回**明确的错误**，
+> 而不是静默地收不到事件。
+
+### 订阅 id
+
+`plugin:event|listen` 返回的是**桥内订阅 id**：
+
+- 同一事件名**多次 `listen` 各自独立**，拿到不同的 id；
+- 退订其中一个**不影响**另一个；
+- `unlisten` 传的是这个 id（不是事件名），未知 id 幂等返回 `null`。
+
+### 客户端生命周期与限额
+
+| 项 | 值 |
+| --- | --- |
+| `clientId` 格式 | `^[A-Za-z0-9_.-]{1,64}$` |
+| 同时存在的客户端 | 64（超出淘汰最久未 poll 的那个） |
+| 客户端空闲 TTL | 300s |
+| 单客户端事件队列 | 1024（溢出丢最旧） |
+| 事件名长度 | ≤ 200 字符（与 tauri 的合法性规则一致，允许 Unicode） |
+
+队列溢出时，`/events` 的响应会带上 `dropped`（自上次成功 poll 以来丢弃了多少条）；
+前端会**告警一次**（恢复到 `dropped === 0` 之后允许再次告警）。
+
 ### 为什么是短轮询而不是 SSE / WebSocket
 
 浏览器自动化工具（Playwright / CDP 生态）普遍用 *networkidle* 判定页面就绪，
@@ -272,16 +365,91 @@ curl -N "http://127.0.0.1:6222/events/stream?client=my-client"
 两次轮询之间留出了空闲窗口，networkidle 可以正常达成。
 
 SSE 通道（`GET /events/stream`）仍然保留，但只作为命令行调试的辅助手段。
+**同一个客户端要么轮询、要么 SSE**：poll 过一次的客户端再开 SSE 会拿到 `409`。
+
+## Channel 与二进制
+
+- **Channel**：Rust → 前端的 `Channel` 推送可用。
+  桥在派发命令前认领参数里的 `__CHANNEL__:<id>`，真实 webview 的 init script
+  把消息通过**核心事件插件**的 `emit` 转发（保留事件名 `tauri-web-dev-bridge:channel-data`），
+  桥再写进对应客户端的队列（事件名 `__tauri_channel__`），浏览器轮询到后投给本地回调。
+  > 需要宿主应用的 capability 含 `core:event:default`（否则应用自己的 `listen` 也不工作）；
+  > 宿主**不需要**为本插件添加任何权限。
+  >
+  > 回调 id 是**随机 `u32`**（与官方 `tauri/scripts/core.js` 一致），
+  > 避免多标签页撞号导致跨客户端错投；Rust 侧还会校验
+  > `(clientId, callbackId)` 必须是该客户端已认领的 id，否则丢弃。
+- **二进制**：
+  - 响应：`InvokeResponseBody::Raw` → `{ ok: true, data: "<base64>", encoding: "base64" }`；
+  - 请求：`argsBase64` → `InvokeBody::Raw`（原始字节负载）；
+  - Channel 消息里 `data` 的**自有属性**里的二进制走 `raw`（逐字段 base64，**只覆盖一层**——
+    再嵌套的 `ArrayBuffer` 仍会退化成数字数组）。
+
+## 安全模型
+
+桥只监听 `127.0.0.1`，但**本机上的任意网页**都能向它发请求
+（CORS 只能限制*读取*响应，不能限制*发送*请求）。因此桥自己做三层校验：
+
+| 层 | 挡住什么 | 不匹配时 |
+| --- | --- | --- |
+| `Host` 头必须是 `127.0.0.1:{port}` / `localhost:{port}` / `[::1]:{port}` | **DNS rebinding**（恶意域名解析到 `127.0.0.1`，浏览器发出的 `Host` 是那个域名） | `403 forbidden host` |
+| `Origin` 头必须在允许列表内（默认 `*`） | 恶意网页直接发请求 | `403 forbidden origin` |
+| `X-Bridge-Token`（默认必需） | 本机上的**其它进程** | `401 unauthorized` |
+
+### 令牌
+
+- 32 字节 CSPRNG → **64 位小写十六进制**，**每次启动重新生成**（桥重启后旧令牌立刻失效）；
+- 常量时间比较，避免通过响应时间猜前缀；
+- 写在描述文件里：Unix 权限 **0600**、**原子写**（先写临时文件再 `rename`）、**应用退出时删除**；
+- `BridgeHandle` 手写了 `Debug`，令牌被脱敏为 `<redacted>`（它会被 `app.manage` 登记、
+  也会出现在日志里）。
+
+### 令牌可能从哪里泄漏
+
+| 路径 | 状态 |
+| --- | --- |
+| 描述文件权限 | Unix `0600`（仅本人可读）；Windows 依赖 ACL |
+| 日志 | `BridgeHandle` 的 `Debug` 已脱敏；桥的日志不打印令牌 |
+| 进程命令行 | **不会**出现——令牌只在描述文件里 |
+| 浏览器 / vite 中间件 | 发现路由会把描述文件**原样**转发给浏览器（含令牌）——这是设计如此（前端需要它），因此**不要**把 dev server 暴露到局域网 |
+
+### 关掉令牌校验
+
+```rust
+tauri_plugin_web_dev_bridge::Builder::new().require_token(false).build()
+```
+
+此时**任何能访问 `127.0.0.1:{port}` 的进程**（本机的其它用户、其它程序、
+以及任何能发 HTTP 请求的东西）都能调用应用的**全部命令**。
+`Host` / `Origin` 校验仍然生效，但它们挡不住本机进程。
+**只在完全信任本机环境时**（例如 CI 里的隔离容器）这么做。
+
+### 其它已知边界
+
+- release 构建**默认关闭**，但 `Builder::enabled(true)` 会**强制打开**——
+  别在生产包里这么写；
+- `/health` **免令牌**，且**不含任何密钥**（没有 `token` 字段）；
+- Channel 的转发事件名 `tauri-web-dev-bridge:channel-data` 是**应用级**事件，
+  因此**能 `app.emit` 的代码可以伪造 Channel 消息**。
+  本插件没有为此额外收紧——**浏览器侧本来就已经拥有调用应用全部命令的能力**，
+  多一个伪造 Channel 消息的入口并不扩大实际攻击面。
+
+更多细节见 **[SECURITY.md](./SECURITY.md)**。
 
 ## 故障排查
 
 | 现象 | 原因与处理 |
 | --- | --- |
 | 浏览器控制台报 `未找到调试桥` | 桌面应用没启动。先跑 `pnpm tauri dev`，再刷新浏览器 |
+| `HTTP 401` | 令牌缺失或过期（桥重启过）。从描述文件重新取令牌；或检查 `installWebDevBridge({ token })` |
+| `HTTP 403` | `Host` / `Origin` 不匹配。检查是否通过代理或非 loopback 地址访问 |
 | 桥返回 `webview \`main\` 不可用` | 应用窗口尚未创建；桥在应用 `setup` 之后才可用，稍等重试 |
 | 事件收不到 | 确认应用在 `emit` 该事件；内核未运行时不会有流量/连接类事件 |
+| 事件轮询停止并告警 `HTTP 409` | 该客户端已处于 SSE 流模式。同一客户端不能同时用轮询与 SSE |
 | 端口被占用 | 自动退化为随机端口，此时只能通过描述文件发现（确认 vite 插件已注册） |
 | 跨域报错 | 桥只监听 `127.0.0.1`；若页面来自其他源，用 `Builder::allow_origin()` 收紧/放开 |
+
+更多见 **[docs/troubleshooting.md](./docs/troubleshooting.md)**。
 
 ## 已知边界
 
@@ -289,7 +457,10 @@ SSE 通道（`GET /events/stream`）仍然保留，但只作为命令行调试�
 - 仅桌面端可用（依赖 `App<Wry>::invoke_key`）。
 - `plugin:window:*` 这类窗口命令作用于**真实窗口**（桌面窗口会跟着动）——
   这正是「像在桌面窗口里点一样」的预期行为。
-- release 构建默认不启用。
+- release 构建默认不启用（`Builder::enabled(true)` 会强制打开）。
+- `convertFileSrc` 在浏览器里**原样返回路径**（浏览器没有 `asset://` 协议）。
+- 独立窗口 / 子 webview 的事件目标需要 tauri 的 `unstable`，本插件未开启。
+- 完整的兼容矩阵与已知不支持项见 **[docs/compatibility.md](./docs/compatibility.md)**。
 
 ## 与其他方案的对比
 

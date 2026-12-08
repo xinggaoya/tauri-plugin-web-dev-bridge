@@ -55,9 +55,69 @@ jobs:
         working-directory: src-tauri
         run: cargo test
 
-  frontend:
-    name: Frontend
+  # MSRV：与 src-tauri/Cargo.toml 的 `rust-version` 保持一致。
+  #
+  # MSRV 跟随**实际解析到的** tauri 版本（tauri 2.13.0 要求 1.92），
+  # 因此这个 job 用的是与本地验证完全相同的工具链与命令。
+  msrv:
+    name: MSRV (Rust ${{ matrix.toolchain }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ['1.92']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust ${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@${{ matrix.toolchain }}
+
+      - name: 缓存 cargo 产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # Tauri 在 Linux 上编译需要 webkit2gtk / appindicator 等系统库。
+      - name: 安装 Linux 系统依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            patchelf
+
+      - name: cargo check
+        working-directory: src-tauri
+        run: cargo check --all-targets
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 库 crate 不提交 Cargo.lock（crates.io 官方建议），
+      # 但 cargo audit 需要一份锁文件才能解析依赖树。
+      - name: 生成锁文件
+        working-directory: src-tauri
+        run: cargo generate-lockfile
+
+      # `--deny unmaintained --deny unsound`：漏洞默认就会让命令失败，
+      # 这里额外把「不再维护」与「不安全」也升级为失败。
+      - name: cargo audit
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          audit-args: '--deny unmaintained --deny unsound --manifest-path src-tauri/Cargo.toml'
+
+  frontend:
+    name: Frontend (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
     steps:
       - uses: actions/checkout@v4
 
@@ -67,7 +127,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
@@ -75,10 +135,15 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: 类型检查
-        run: pnpm exec tsc -p tsconfig.json --noEmit
+        run: pnpm type-check
 
       - name: 单元测试
         run: pnpm test
+
+      # 覆盖率阈值在 vitest.config.ts 里（statements 85 / branches 75 /
+      # functions 85 / lines 90），低于阈值时本步失败。
+      - name: 单元测试 + 覆盖率
+        run: pnpm test:coverage
 
       - name: 格式检查
         run: pnpm exec prettier --check "**/*.{ts,json}"

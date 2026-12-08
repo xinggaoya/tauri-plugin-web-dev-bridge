@@ -501,7 +501,7 @@ describe('BridgeTransport.startEventPolling', () => {
     }
   })
 
-  it('dropped 大于 0 时告警一次，恢复后不再告警', async () => {
+  it('dropped 大于 0 时告警一次，恢复后允许再次告警', async () => {
     vi.useFakeTimers()
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     try {

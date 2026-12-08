@@ -1,6 +1,6 @@
 {
   "name": "tauri-plugin-web-dev-bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "让普通浏览器直连运行中的 Tauri v2 应用真实后端，用于网页调试与浏览器自动化测试。",
   "keywords": [
     "tauri",
@@ -13,6 +13,10 @@
   ],
   "license": "MIT",
   "type": "module",
+  "packageManager": "pnpm@10",
+  "engines": {
+    "node": ">=20"
+  },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {

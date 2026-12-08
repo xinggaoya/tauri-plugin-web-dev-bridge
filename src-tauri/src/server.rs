@@ -23,7 +23,7 @@ use tokio::time::{self, Instant};
 
 use crate::auth;
 use crate::dispatch::{self, BridgeContext};
-use crate::events::EventRegistry;
+use crate::events::{EventRegistry, STREAMING_ERROR};
 use crate::http::{self, CorsConfig, HttpError, HttpRequest};
 use crate::BridgeConfig;
 
@@ -32,15 +32,6 @@ const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 
 /// `/health` 里的桥标识。浏览器侧探活时必须校验它。
 pub(crate) const BRIDGE_HEALTH_MARKER: &str = "tauri-plugin-web-dev-bridge";
-
-/// 客户端正处于 SSE 流模式时的错误文案（**线路契约**，逐字固定）。
-///
-/// `events.rs` 里的 `poll()` 目前也返回这个字符串。两边应当共享同一个常量，
-/// 但本轮不允许改动 `events.rs`——已作为跟进项记在任务报告里。
-///
-/// 之所以不能靠字符串匹配来判定状态码：一旦 `events.rs` 改了文案，
-/// 409 会静默退化成 400，前端的「409 → 停止轮询」就变成了无限轮询。
-const STREAMING_ERROR: &str = "client is streaming";
 
 /// 请求头读取的**总**截止时间。
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -789,10 +780,10 @@ fn percent_decode(value: &str) -> String {
 mod tests {
     use super::{
         error_body, invoke_envelope, percent_decode, query_param, run, ServerLimits, ServerOptions,
-        ServerTimeouts, STREAMING_ERROR,
+        ServerTimeouts,
     };
     use crate::dispatch::{BridgeContext, InvokeOutcome};
-    use crate::events::EventRegistry;
+    use crate::events::{EventRegistry, STREAMING_ERROR};
     use crate::BridgeConfig;
     use serde_json::{json, Value};
     use std::time::Duration;
@@ -1518,6 +1509,69 @@ mod tests {
         assert!(buffer.is_empty(), "超时前不应返回任何响应: {buffer:?}");
     }
 
+    #[tokio::test]
+    async fn slow_drip_client_is_cut_off_by_the_total_header_deadline() {
+        // 头读取是**总**截止时间，而不是「每次 read 重置」。
+        //
+        // 鉴别力：这里让客户端每 100ms 只滴一个字节（远小于 400ms 的总预算），
+        // 一直滴 2s。如果实现是「每次 read 重置计时器」，
+        // 服务端会一直等到滴完（≥2s）才放弃；真正的总截止时间会在 ~400ms 处断开。
+        let options = ServerOptions {
+            timeouts: ServerTimeouts {
+                header_read: Duration::from_millis(400),
+                ..ServerTimeouts::default()
+            },
+            ..ServerOptions::default()
+        };
+        let (port, _app, _events) =
+            start_server_with(true, "*", options, None, Duration::from_secs(5)).await;
+
+        let stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("连接桥");
+        let (mut reader, mut writer) = stream.into_split();
+
+        // 后台滴字节：每 100ms 一个字节，共 20 个（2s）。
+        let drip = tokio::spawn(async move {
+            let chunk = [b'x'; 1];
+            for _ in 0..20 {
+                if writer.write_all(&chunk).await.is_err() {
+                    // 服务端已经断开（这正是本用例期望的结果）。
+                    return;
+                }
+                let _ = writer.flush().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+
+        let started = tokio::time::Instant::now();
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(5), reader.read(&mut chunk))
+                .await
+                .expect("连接应当被服务端关闭")
+                .expect("读取响应");
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let elapsed = started.elapsed();
+
+        drip.abort();
+
+        assert!(buffer.is_empty(), "超时前不应返回任何响应: {buffer:?}");
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "总截止时间没有生效：连接在 {elapsed:?} 后才被关闭（滴字节仍在持续）"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "连接被过早关闭（{elapsed:?}），总截止时间不应小于配置值"
+        );
+    }
+
     #[test]
     fn error_body_keeps_the_contract_field_order() {
         // 协议契约逐字写的是 `{"ok":false,"error":"..."}`。
@@ -1525,7 +1579,19 @@ mod tests {
             error_body("too many requests"),
             "{\"ok\":false,\"error\":\"too many requests\"}"
         );
+    }
+
+    #[test]
+    fn streaming_error_is_one_shared_constant() {
+        // 事件层（`events.rs` 的 `poll`）与 HTTP 层（409 响应体）必须用**同一个**常量。
+        // 文案一旦分叉，409 会静默退化成 400，前端的「409 → 停止轮询」就失效了。
         assert_eq!(STREAMING_ERROR, "client is streaming");
+        assert_eq!(
+            error_body(STREAMING_ERROR),
+            "{\"ok\":false,\"error\":\"client is streaming\"}"
+        );
+        // 同一个常量也必须能从事件层取到（不是各写一份字面量）。
+        assert_eq!(crate::events::STREAMING_ERROR, STREAMING_ERROR);
     }
 
     #[test]
