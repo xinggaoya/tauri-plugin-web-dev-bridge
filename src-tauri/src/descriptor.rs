@@ -64,9 +64,13 @@ pub(crate) fn resolve_descriptor_path(explicit: Option<&Path>, env: Option<&OsSt
     }
 }
 
-/// 原子写入描述文件。
+/// 原子写入描述文件（返回可读的错误信息）。
 ///
-/// 失败时返回可读的错误信息（调用方把它包成 `BridgeError::Descriptor`）。
+/// **仅供测试使用**：生产路径请用 [`write_atomic`]。
+/// `Result<(), String>` 会把 `io::ErrorKind::PermissionDenied` 之类的关键信息抹成
+/// 一个普通字符串，而 `BridgeError::Descriptor.source` 需要保留**真实的**
+/// `std::io::Error`（`{ path, source }` 得名副其实）。
+#[cfg(test)]
 pub(crate) fn write(path: &Path, descriptor: &Descriptor) -> Result<(), String> {
     write_atomic(path, descriptor).map_err(|error| error.to_string())
 }
@@ -143,7 +147,9 @@ pub(crate) fn remove(path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use super::{descriptor_path, remove, resolve_descriptor_path, write, Descriptor};
+    use super::{
+        descriptor_path, remove, resolve_descriptor_path, write, write_atomic, Descriptor,
+    };
     use crate::BridgeConfig;
     use std::ffi::OsStr;
     use std::path::PathBuf;
@@ -273,6 +279,24 @@ mod tests {
             Some(value) => std::env::set_var(super::DESCRIPTOR_PATH_ENV, value),
             None => std::env::remove_var(super::DESCRIPTOR_PATH_ENV),
         }
+    }
+
+    #[test]
+    fn write_atomic_reports_a_real_os_error() {
+        let dir = temp_dir("descriptor-io-error");
+        // 目标路径的父级是一个**普通文件** → 建目录必然失败。
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").expect("写入阻塞文件");
+
+        let error = write_atomic(&blocker.join("bridge.json"), &sample())
+            .expect_err("父级不是目录时必须写失败");
+        // 必须是**真实的** OS 错误（`raw_os_error` 有值），
+        // 而不是被字符串包起来的 `io::Error::other(reason)`（它没有 OS 错误码）。
+        // `BridgeError::Descriptor.source` 要保留的就是这种错误。
+        assert!(
+            error.raw_os_error().is_some(),
+            "错误应当保留真实的 OS 错误码，实际是 {error:?}"
+        );
     }
 
     #[test]

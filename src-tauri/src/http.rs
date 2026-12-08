@@ -30,6 +30,10 @@ pub(crate) struct HttpRequest {
     pub path: String,
     /// 查询串（不含 `?`）。
     pub query: String,
+    /// HTTP 版本（如 `HTTP/1.1`）。
+    ///
+    /// HTTP/1.0 没有持久连接：服务端必须回 `Connection: close` 并关掉连接。
+    pub version: String,
     /// 请求头（保持原始大小写，允许重名）。
     pub headers: Vec<(String, String)>,
     /// 请求体。
@@ -96,6 +100,7 @@ pub(crate) fn split_request(buffer: &[u8]) -> Result<(HttpRequest, usize), HttpE
         None => (target.to_string(), String::new()),
     };
 
+    let version = version.to_string();
     let mut headers: Vec<(String, String)> = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -119,7 +124,20 @@ pub(crate) fn split_request(buffer: &[u8]) -> Result<(HttpRequest, usize), HttpE
         return Err(HttpError::LengthRequired);
     }
 
-    let content_length = match header_value(&headers, "content-length") {
+    // 重名的 `Content-Length` 一律拒绝（**哪怕两个值相同**）：
+    // 不同实现可能取第一个也可能取最后一个，请求边界因此变得有歧义（请求走私）。
+    let content_lengths: Vec<&str> = headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    if content_lengths.len() > 1 {
+        return Err(HttpError::Malformed(
+            "重复的 Content-Length 请求头".to_string(),
+        ));
+    }
+
+    let content_length = match content_lengths.first() {
         Some(raw) => raw
             .parse::<usize>()
             .map_err(|_| HttpError::Malformed(format!("非法 Content-Length: {raw}")))?,
@@ -145,6 +163,7 @@ pub(crate) fn split_request(buffer: &[u8]) -> Result<(HttpRequest, usize), HttpE
             method,
             path,
             query,
+            version,
             headers,
             body,
         },
@@ -172,14 +191,6 @@ pub(crate) fn header_values<'a>(request: &'a HttpRequest, name: &str) -> Vec<&'a
         .filter(|(key, _)| key.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.as_str())
         .collect()
-}
-
-/// 在头列表里取值（大小写不敏感）。
-fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.as_str())
 }
 
 /// 跨域相关配置。
@@ -253,6 +264,9 @@ pub(crate) fn response_head(
 ///
 /// 必须带 `Access-Control-Max-Age`：否则浏览器会把预检结果当作不可缓存，
 /// 导致**每一次** IPC 调用都先发一次 OPTIONS。
+///
+/// 204 **不得**带 `Content-Length`（RFC 9110 §15.3.5 / §8.6：
+/// 1xx 与 204 响应没有内容体，服务器 MUST NOT 发送 `Content-Length`）。
 pub(crate) fn preflight_head(cors: &CorsConfig) -> String {
     format!(
         "HTTP/1.1 204 No Content\r\n\
@@ -262,7 +276,6 @@ pub(crate) fn preflight_head(cors: &CorsConfig) -> String {
          Access-Control-Max-Age: 86400\r\n\
          Vary: Origin\r\n\
          Cache-Control: no-store\r\n\
-         Content-Length: 0\r\n\
          Connection: close\r\n\r\n",
         origin = cors.allow_origin,
         methods = ALLOW_METHODS,
@@ -327,6 +340,17 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_request_version() {
+        let raw = "GET /health HTTP/1.0\r\nHost: x\r\n\r\n";
+        let request = parse_request(raw.as_bytes()).expect("解析成功");
+        assert_eq!(request.version, "HTTP/1.0");
+
+        let raw = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+        let request = parse_request(raw.as_bytes()).expect("解析成功");
+        assert_eq!(request.version, "HTTP/1.1");
+    }
+
+    #[test]
     fn keeps_duplicate_headers_and_lookup_is_case_insensitive() {
         let raw = "GET /health HTTP/1.1\r\nX-Test: one\r\nx-test: two\r\n\r\n";
         let request = parse_request(raw.as_bytes()).expect("解析成功");
@@ -369,6 +393,22 @@ mod tests {
             parse_request(raw.as_bytes()),
             Err(HttpError::LengthRequired)
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_content_length() {
+        // 两个值相同也拒绝：不同实现取第一个还是最后一个会有歧义。
+        let raw = "POST /invoke HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nab";
+        assert!(matches!(
+            parse_request(raw.as_bytes()),
+            Err(HttpError::Malformed(_))
+        ));
+
+        let raw = "POST /invoke HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: 3\r\n\r\nab";
+        assert!(matches!(
+            parse_request(raw.as_bytes()),
+            Err(HttpError::Malformed(_))
+        ));
     }
 
     #[test]
@@ -430,6 +470,16 @@ mod tests {
         assert!(head.contains("Access-Control-Allow-Headers: Content-Type, X-Bridge-Token\r\n"));
         assert!(head.contains("Vary: Origin\r\n"));
         assert!(head.contains("Cache-Control: no-store\r\n"));
+    }
+
+    #[test]
+    fn preflight_head_omits_content_length() {
+        // RFC 9110 §15.3.5：204 响应没有内容体，MUST NOT 带 Content-Length。
+        let head = preflight_head(&cors());
+        assert!(!head.contains("Content-Length"));
+        // 其余响应仍然带 Content-Length。
+        let head = response_head(200, "application/json; charset=utf-8", 2, &cors(), true);
+        assert!(head.contains("Content-Length: 2\r\n"));
     }
 
     #[test]

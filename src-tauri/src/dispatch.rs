@@ -27,6 +27,9 @@ const EVENT_UNLISTEN_CMD: &str = "plugin:event|unlisten";
 /// 桥的运行时上下文。可克隆（内部全部是 `Arc` / 克隆句柄）。
 ///
 /// 泛型化到 `R: Runtime` 是为了能用 `tauri::test` 的 `MockRuntime` 做真实的事件测试。
+///
+/// 这里**只保留 IPC 必需**的字段。鉴权相关（令牌、`require_token`、允许的来源）
+/// 属于 HTTP 层，统一由 `BridgeConfig` 与服务端状态持有，避免出现两份可能不一致的来源。
 pub(crate) struct BridgeContext<R: Runtime> {
     /// 应用句柄，用于取 webview、注册事件监听。
     pub(crate) app: AppHandle<R>,
@@ -42,10 +45,6 @@ pub(crate) struct BridgeContext<R: Runtime> {
     pub(crate) webview_label: String,
     /// 单次调用超时。
     pub(crate) timeout: Duration,
-    /// 本次启动的鉴权令牌（64 位小写十六进制）。
-    pub(crate) token: String,
-    /// 是否要求携带令牌（`require_token(false)` 时跳过令牌校验）。
-    pub(crate) require_token: bool,
     /// 进程启动时刻（Unix 毫秒）。
     pub(crate) started_at: u64,
     /// 宿主应用标识（`app.config().identifier`）。
@@ -62,8 +61,6 @@ impl<R: Runtime> Clone for BridgeContext<R> {
             invoke_key: self.invoke_key.clone(),
             webview_label: self.webview_label.clone(),
             timeout: self.timeout,
-            token: self.token.clone(),
-            require_token: self.require_token,
             started_at: self.started_at,
             app_id: self.app_id.clone(),
         }
@@ -341,8 +338,6 @@ mod tests {
             invoke_key: None,
             webview_label: "main".to_string(),
             timeout: Duration::from_secs(1),
-            token: "a".repeat(64),
-            require_token: true,
             started_at: 0,
             app_id: "com.example.app".to_string(),
         }

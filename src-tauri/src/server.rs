@@ -33,7 +33,16 @@ const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 /// `/health` 里的桥标识。浏览器侧探活时必须校验它。
 pub(crate) const BRIDGE_HEALTH_MARKER: &str = "tauri-plugin-web-dev-bridge";
 
-/// 请求头读取超时。
+/// 客户端正处于 SSE 流模式时的错误文案（**线路契约**，逐字固定）。
+///
+/// `events.rs` 里的 `poll()` 目前也返回这个字符串。两边应当共享同一个常量，
+/// 但本轮不允许改动 `events.rs`——已作为跟进项记在任务报告里。
+///
+/// 之所以不能靠字符串匹配来判定状态码：一旦 `events.rs` 改了文案，
+/// 409 会静默退化成 400，前端的「409 → 停止轮询」就变成了无限轮询。
+const STREAMING_ERROR: &str = "client is streaming";
+
+/// 请求头读取的**总**截止时间。
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 请求体读取超时。
@@ -60,17 +69,80 @@ const SSE_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// 已知的路由（用于区分 404 与 405）。
 const KNOWN_PATHS: [&str; 4] = ["/health", "/invoke", "/events", "/events/stream"];
 
+/// 服务端的限额（默认值 = 协议契约里的精确值）。
+///
+/// 做成可注入的结构而不是写死的常量：限额相关的分支（503）很难靠
+/// “造足够多的并发连接” 来测试，注入后才能在测试里把额度调成 1。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServerLimits {
+    /// 同时存在的连接数上限。
+    pub connections: usize,
+    /// 同时执行的命令数上限。
+    pub invokes: usize,
+    /// 同时存在的 SSE 连接数上限。
+    pub sse_clients: usize,
+}
+
+impl Default for ServerLimits {
+    fn default() -> Self {
+        Self {
+            connections: MAX_CONNECTIONS,
+            invokes: MAX_CONCURRENT_INVOKES,
+            sse_clients: MAX_SSE_CLIENTS,
+        }
+    }
+}
+
+/// 服务端的超时（默认值 = 协议契约里的精确值）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ServerTimeouts {
+    /// 请求头读取的**总**截止时间（对整块头生效，不是每次 read 重置）。
+    pub header_read: Duration,
+    /// 请求体读取超时。
+    pub body_read: Duration,
+    /// keep-alive 连接的空闲超时。
+    pub keepalive_idle: Duration,
+}
+
+impl Default for ServerTimeouts {
+    fn default() -> Self {
+        Self {
+            header_read: HEADER_READ_TIMEOUT,
+            body_read: BODY_READ_TIMEOUT,
+            keepalive_idle: KEEPALIVE_IDLE_TIMEOUT,
+        }
+    }
+}
+
+/// 服务端的限额与超时（可注入，便于测试）。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ServerOptions {
+    /// 限额。
+    pub limits: ServerLimits,
+    /// 超时。
+    pub timeouts: ServerTimeouts,
+}
+
 /// 服务端共享状态。
 pub(crate) struct ServerState<R: Runtime> {
     /// **实际**监听的端口（`Host` 校验要用它，而不是配置里的端口——
     /// 端口被占用时桥会退化成随机端口）。
     pub(crate) port: u16,
-    /// 运行配置。
+    /// 运行配置（鉴权相关的唯一来源：`require_token` / `allow_origin` 都在这里）。
     pub(crate) config: BridgeConfig,
-    /// 运行时上下文。
+    /// 运行时上下文（只含 IPC 必需字段）。
     pub(crate) context: BridgeContext<R>,
-    /// 跨域配置。
+    /// 本次启动的鉴权令牌。
+    ///
+    /// 令牌是**运行时**产物（每次启动重新生成），不属于用户配置，
+    /// 因此单独存在服务端状态里，而不是塞进 `BridgeConfig`。
+    pub(crate) token: String,
+    /// 跨域配置（由 `config.allow_origin` 派生）。
     pub(crate) cors: CorsConfig,
+    /// 限额。
+    pub(crate) limits: ServerLimits,
+    /// 超时。
+    pub(crate) timeouts: ServerTimeouts,
     /// 连接数信号量。
     pub(crate) connections: Arc<Semaphore>,
     /// 并发调用信号量。
@@ -87,6 +159,8 @@ pub(crate) async fn run<R: Runtime>(
     listener: TcpListener,
     config: BridgeConfig,
     context: BridgeContext<R>,
+    token: String,
+    options: ServerOptions,
 ) {
     let port = listener
         .local_addr()
@@ -97,9 +171,12 @@ pub(crate) async fn run<R: Runtime>(
         cors: CorsConfig::new(config.allow_origin.clone()),
         config,
         context,
-        connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
-        invokes: Arc::new(Semaphore::new(MAX_CONCURRENT_INVOKES)),
-        sse_clients: Arc::new(Semaphore::new(MAX_SSE_CLIENTS)),
+        token,
+        limits: options.limits,
+        timeouts: options.timeouts,
+        connections: Arc::new(Semaphore::new(options.limits.connections)),
+        invokes: Arc::new(Semaphore::new(options.limits.invokes)),
+        sse_clients: Arc::new(Semaphore::new(options.limits.sse_clients)),
     });
 
     loop {
@@ -129,28 +206,52 @@ pub(crate) async fn handle_connection<R: Runtime>(
     let permit = match Arc::clone(&state.connections).try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
-            let body = json!({ "ok": false, "error": "too many requests" });
-            write_json(&mut stream, 503, &body, &state.cors, false).await?;
+            log::debug!(
+                "[web-dev-bridge] 连接数超限（上限 {}）",
+                state.limits.connections
+            );
+            write_error(&mut stream, 503, "too many requests", &state.cors).await?;
             return Ok(());
         }
     };
     let _permit = permit;
 
     let mut buffer: Vec<u8> = Vec::with_capacity(4096);
+    let mut first_request = true;
     loop {
-        // 空闲等待：keep-alive 连接在 30 秒内没有新请求就关闭。
-        if buffer.is_empty() {
-            match time::timeout(KEEPALIVE_IDLE_TIMEOUT, stream.readable()).await {
-                Err(_) => return Ok(()),
-                Ok(Err(error)) => {
-                    log::debug!("[web-dev-bridge] 等待下一个请求失败: {error}");
-                    return Ok(());
+        // 头读取的**总**截止时间（不是每次 read 重置）。
+        //
+        // 为什么必须是总截止时间：如果每次 read 都重置 10s 计时器，
+        // 一个慢速滴字节的客户端就能无限期地占住一个连接槽（64 个槽位
+        // 都能被这种连接吃掉），桥就彻底不可用了。
+        let header_deadline = if first_request {
+            // 第一个请求：等待「客户端开始发送」的时间也算进同一份预算里。
+            Instant::now() + state.timeouts.header_read
+        } else {
+            // 后续请求（keep-alive）：先按空闲超时等下一个请求到来，
+            // 再给整块头一个独立的 10s 总截止时间。
+            if buffer.is_empty() {
+                match time::timeout(state.timeouts.keepalive_idle, stream.readable()).await {
+                    Err(_) => return Ok(()),
+                    Ok(Err(error)) => {
+                        log::debug!("[web-dev-bridge] 等待下一个请求失败: {error}");
+                        return Ok(());
+                    }
+                    Ok(Ok(())) => {}
                 }
-                Ok(Ok(())) => {}
             }
-        }
+            Instant::now() + state.timeouts.header_read
+        };
+        first_request = false;
 
-        let (request, consumed) = match read_request(&mut stream, &mut buffer).await {
+        let (request, consumed) = match read_request(
+            &mut stream,
+            &mut buffer,
+            header_deadline,
+            state.timeouts.body_read,
+        )
+        .await
+        {
             Ok(Some(parsed)) => parsed,
             Ok(None) => return Ok(()),
             Err(RequestError::Closed) | Err(RequestError::Timeout) => return Ok(()),
@@ -164,8 +265,7 @@ pub(crate) async fn handle_connection<R: Runtime>(
                     HttpError::BodyTooLarge => "request body too large",
                     _ => "malformed request",
                 };
-                let body = json!({ "ok": false, "error": message });
-                let _ = write_json(&mut stream, status, &body, &state.cors, false).await;
+                let _ = write_error(&mut stream, status, message, &state.cors).await;
                 return Ok(());
             }
         };
@@ -188,11 +288,17 @@ enum RequestError {
 }
 
 /// 读取并解析一个 HTTP 请求（含请求体）。
+///
+/// `header_deadline` 是**整块头**的总截止时间（对所有 read 共享一个期限，
+/// 不是每次 read 重置）；头一旦读完，请求体另给一个完整的 `body_timeout`。
 async fn read_request(
     stream: &mut TcpStream,
     buffer: &mut Vec<u8>,
+    header_deadline: Instant,
+    body_timeout: Duration,
 ) -> Result<Option<(HttpRequest, usize)>, RequestError> {
     let mut chunk = [0u8; 4096];
+    let mut body_deadline: Option<Instant> = None;
     loop {
         match http::split_request(buffer) {
             Ok(parsed) => return Ok(Some(parsed)),
@@ -200,13 +306,14 @@ async fn read_request(
             Err(error) => return Err(RequestError::Protocol(error)),
         }
 
-        // 头没读完 → 用请求头超时；头已读完但体没读完 → 用请求体超时。
-        let timeout = if http::find_header_end(buffer).is_some() {
-            BODY_READ_TIMEOUT
+        // 头没读完 → 用头读取的**总**截止时间；
+        // 头已读完但体没读完 → 从此刻起给请求体一个完整的超时。
+        let deadline = if http::find_header_end(buffer).is_some() {
+            *body_deadline.get_or_insert_with(|| Instant::now() + body_timeout)
         } else {
-            HEADER_READ_TIMEOUT
+            header_deadline
         };
-        match time::timeout(timeout, stream.read(&mut chunk)).await {
+        match time::timeout_at(deadline, stream.read(&mut chunk)).await {
             Err(_) => return Err(RequestError::Timeout),
             Ok(Err(error)) => {
                 log::debug!("[web-dev-bridge] 读取请求失败: {error}");
@@ -246,9 +353,10 @@ async fn route_request<R: Runtime>(
     }
 
     // 4. 令牌校验（`/health` 免令牌，便于探活）。
-    if state.context.require_token && request.path != "/health" {
+    //    `require_token` 只有 `config` 这一个来源（不再从 context 里读第二份）。
+    if state.config.require_token && request.path != "/health" {
         let provided = http::header(request, "x-bridge-token");
-        if !auth::token_matches(&state.context.token, provided) {
+        if !auth::token_matches(&state.token, provided) {
             write_error(stream, 401, "unauthorized", &state.cors).await?;
             return Ok(false);
         }
@@ -279,9 +387,18 @@ async fn route_request<R: Runtime>(
                 write_error(stream, 400, &reason, &state.cors).await?;
                 return Ok(false);
             }
-            let since = query_param(&request.query, "since")
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(0);
+            let since = match query_param(&request.query, "since") {
+                Some(raw) => match raw.parse::<u64>() {
+                    Ok(value) => value,
+                    Err(_) => {
+                        // 非法游标：静默当 0 处理会把全部积压事件重放一遍，
+                        // 与「从游标继续」的语义不符——直接 400。
+                        write_error(stream, 400, "invalid since cursor", &state.cors).await?;
+                        return Ok(false);
+                    }
+                },
+                None => 0,
+            };
             match state.context.events.poll(&client_id, since) {
                 Ok(outcome) => {
                     let body = json!({
@@ -293,9 +410,12 @@ async fn route_request<R: Runtime>(
                     write_json(stream, 200, &body, &state.cors, keep_alive).await?;
                     Ok(keep_alive)
                 }
-                Err(reason) => {
-                    // 契约：客户端正处于 SSE 流模式 → 409；clientId 非法 → 400。
-                    write_error(stream, poll_error_status(&reason), &reason, &state.cors).await?;
+                Err(_) => {
+                    // `poll` 的错误**只可能是**「客户端正处于 SSE 流模式」：
+                    // `clientId` 在调用之前已经校验过（非法 → 400）。
+                    // 因此这里无条件映射为 409，不再拿错误文案做字符串匹配
+                    // （文案一改，409 就会静默退化成 400，前端会陷入无限轮询）。
+                    write_error(stream, 409, STREAMING_ERROR, &state.cors).await?;
                     Ok(false)
                 }
             }
@@ -414,8 +534,14 @@ async fn route_request<R: Runtime>(
     }
 }
 
-/// 客户端是否希望保持连接（默认保持，除非它明确要求关闭）。
+/// 客户端是否希望保持连接。
+///
+/// - HTTP/1.0 没有持久连接：直接关闭（否则服务器会白等 30s 空闲超时）；
+/// - HTTP/1.1 默认保持，除非客户端明确要求 `Connection: close`。
 fn client_wants_keep_alive(request: &HttpRequest) -> bool {
+    if request.version == "HTTP/1.0" {
+        return false;
+    }
     match http::header(request, "connection") {
         Some(value) => !value
             .to_ascii_lowercase()
@@ -459,16 +585,16 @@ fn invoke_envelope(outcome: Result<dispatch::InvokeOutcome, Value>) -> Value {
     }
 }
 
-/// 事件注册表的错误 → HTTP 状态码。
+/// 构造错误响应体（**逐字**按协议契约的字段顺序）。
 ///
-/// 契约：客户端正处于流模式 → 409；`clientId` 非法 → 400。
-/// （`clientId` 在调用 `poll` 之前就校验过了，所以剩下的错误只可能是流模式。）
-fn poll_error_status(reason: &str) -> u16 {
-    if reason == "client is streaming" {
-        409
-    } else {
-        400
-    }
+/// 协议契约写的是 `{"ok":false,"error":"..."}`，而 `serde_json` 的 `Map`
+/// 默认是 `BTreeMap`（按键名排序），`json!` + `to_string` 会得到
+/// `{"error":"...","ok":false}`——顺序与契约不一致。
+/// 这里手拼字符串，保证线路上的字节与契约逐字相同。
+fn error_body(message: &str) -> String {
+    let encoded =
+        serde_json::to_string(message).unwrap_or_else(|_| "\"unknown error\"".to_string());
+    format!("{{\"ok\":false,\"error\":{encoded}}}")
 }
 
 /// 解 base64（标准字母表，允许补齐）。
@@ -575,6 +701,17 @@ async fn write_json(
 ) -> Result<(), String> {
     let body = serde_json::to_string(payload)
         .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"序列化响应失败\"}".to_string());
+    write_raw_json(stream, status, &body, cors, keep_alive).await
+}
+
+/// 写一个**已经序列化好**的 JSON 响应体（字段顺序由调用方决定）。
+async fn write_raw_json(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+    cors: &CorsConfig,
+    keep_alive: bool,
+) -> Result<(), String> {
     let head = http::response_head(status, JSON_CONTENT_TYPE, body.len(), cors, keep_alive);
     stream
         .write_all(head.as_bytes())
@@ -591,14 +728,16 @@ async fn write_json(
 }
 
 /// 写一个错误响应（`Connection: close`）。
+///
+/// 响应体逐字为 `{"ok":false,"error":"<message>"}`（见 [`error_body`]）。
 async fn write_error(
     stream: &mut TcpStream,
     status: u16,
     message: &str,
     cors: &CorsConfig,
 ) -> Result<(), String> {
-    let body = json!({ "ok": false, "error": message });
-    write_json(stream, status, &body, cors, false).await
+    let body = error_body(message);
+    write_raw_json(stream, status, &body, cors, false).await
 }
 
 /// 写 CORS 预检响应。
@@ -648,7 +787,10 @@ fn percent_decode(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{invoke_envelope, percent_decode, poll_error_status, query_param, run};
+    use super::{
+        error_body, invoke_envelope, percent_decode, query_param, run, ServerLimits, ServerOptions,
+        ServerTimeouts, STREAMING_ERROR,
+    };
     use crate::dispatch::{BridgeContext, InvokeOutcome};
     use crate::events::EventRegistry;
     use crate::BridgeConfig;
@@ -661,6 +803,9 @@ mod tests {
 
     /// 测试用令牌。
     const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// 慢命令 `slow` 的挂起时长（够用来把并发额度占住，又不至于让测试变慢）。
+    const SLOW_COMMAND_DELAY: Duration = Duration::from_secs(2);
 
     /// 一次 HTTP 响应。
     struct TestResponse {
@@ -683,8 +828,23 @@ mod tests {
     }
 
     /// 构造一个带 `main` 窗口的 mock 应用。
+    ///
+    /// 应用注册了一个「慢命令」`slow`：它会挂起 2 秒才回应。
+    /// 用来把一个 `/invoke` 悬在“进行中”，从而占住并发额度。
     fn mock_app() -> App<MockRuntime> {
         let app = mock_builder()
+            .invoke_handler(|invoke| {
+                if invoke.message.command() == "slow" {
+                    let resolver = invoke.resolver.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(SLOW_COMMAND_DELAY).await;
+                        resolver.resolve(Ok::<(), String>(()));
+                    });
+                } else {
+                    invoke.resolver.resolve(Ok::<(), String>(()));
+                }
+                true
+            })
             .build(mock_context(noop_assets()))
             .expect("构建 mock 应用");
         tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -700,22 +860,43 @@ mod tests {
         require_token: bool,
         allow_origin: &str,
     ) -> (u16, App<MockRuntime>, EventRegistry<MockRuntime>) {
+        start_server_with(
+            require_token,
+            allow_origin,
+            ServerOptions::default(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    /// 起一个桥（可注入限额、超时与 invoke_key）。
+    ///
+    /// `invoke_key` 传 `None` 时，桥拿不到 invoke_key（正好用来测
+    /// 「桥未取得 invoke_key」的错误路径）；传 `Some(tauri::test::INVOKE_KEY)`
+    /// 时，IPC 消息能真正走到应用的命令处理器（慢命令 `slow` 就在那里）。
+    async fn start_server_with(
+        require_token: bool,
+        allow_origin: &str,
+        options: ServerOptions,
+        invoke_key: Option<String>,
+        invoke_timeout: Duration,
+    ) -> (u16, App<MockRuntime>, EventRegistry<MockRuntime>) {
         let app = mock_app();
         let events = EventRegistry::new(app.handle().clone());
         let context = BridgeContext {
             app: app.handle().clone(),
             events: events.clone(),
-            // 拿不到 invoke_key：正好用来测「桥未取得 invoke_key」的错误路径。
-            invoke_key: None,
+            // 默认拿不到 invoke_key：正好用来测「桥未取得 invoke_key」的错误路径。
+            invoke_key,
             webview_label: "main".to_string(),
-            timeout: Duration::from_secs(5),
-            token: TOKEN.to_string(),
-            require_token,
+            timeout: invoke_timeout,
             started_at: 1_733_700_000_000,
             app_id: "com.example.app".to_string(),
         };
         let config = BridgeConfig {
             allow_origin: allow_origin.to_string(),
+            require_token,
             ..BridgeConfig::default()
         };
 
@@ -725,7 +906,7 @@ mod tests {
         let port = listener.local_addr().expect("读取本地地址").port();
 
         tokio::spawn(async move {
-            run(listener, config, context).await;
+            run(listener, config, context, TOKEN.to_string(), options).await;
         });
         (port, app, events)
     }
@@ -1189,12 +1370,162 @@ mod tests {
 
         assert_eq!(response.status, 409);
         assert_eq!(response.json()["error"], "client is streaming");
+        // 响应体逐字固定（协议契约）。
+        assert_eq!(
+            response.body,
+            "{\"ok\":false,\"error\":\"client is streaming\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_invoke_over_the_limit_is_too_many_requests() {
+        // 把并发额度调成 1：第一个 /invoke 悬着不返回，第二个必然超限。
+        let options = ServerOptions {
+            limits: ServerLimits {
+                invokes: 1,
+                ..ServerLimits::default()
+            },
+            ..ServerOptions::default()
+        };
+        let (port, _app, _events) = start_server_with(
+            true,
+            "*",
+            options,
+            Some(tauri::test::INVOKE_KEY.to_string()),
+            Duration::from_secs(30),
+        )
+        .await;
+
+        let payload = "{\"cmd\":\"slow\",\"args\":{}}";
+        let mut first = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("连接桥");
+        first
+            .write_all(request(port, "POST", "/invoke", Some(TOKEN), Some(payload)).as_bytes())
+            .await
+            .expect("写入第一个请求");
+        first.flush().await.expect("刷新第一个请求");
+
+        // 等第一个请求真的进入 invoke 阶段（`slow` 会挂起 2 秒，占住额度）。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let response = send(
+            port,
+            &request(port, "POST", "/invoke", Some(TOKEN), Some(payload)),
+        )
+        .await;
+
+        assert_eq!(response.status, 503);
+        // 响应体逐字固定。
+        assert_eq!(
+            response.body,
+            "{\"ok\":false,\"error\":\"too many requests\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_1_0_client_gets_a_connection_close() {
+        let (port, _app, _events) = start_server(true, "*").await;
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("连接桥");
+        let raw = format!("GET /health HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        stream.write_all(raw.as_bytes()).await.expect("写入请求");
+        stream.flush().await.expect("刷新请求");
+
+        let response = read_response(&mut stream).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("connection"), Some("close"));
+
+        // 服务端随后关闭连接。
+        let mut chunk = [0u8; 64];
+        let read = stream.read(&mut chunk).await.expect("读取响应尾部");
+        assert_eq!(read, 0, "HTTP/1.0 之后连接应当被关闭");
+    }
+
+    #[tokio::test]
+    async fn events_with_invalid_since_is_bad_request() {
+        let (port, _app, _events) = start_server(true, "*").await;
+        let response = send(
+            port,
+            &request(
+                port,
+                "GET",
+                "/events?client=client-a&since=not-a-number",
+                Some(TOKEN),
+                None,
+            ),
+        )
+        .await;
+
+        assert_eq!(response.status, 400);
+        assert_eq!(
+            response.body,
+            "{\"ok\":false,\"error\":\"invalid since cursor\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_content_length_is_bad_request() {
+        let (port, _app, _events) = start_server(true, "*").await;
+        let raw = format!(
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"
+        );
+        let response = send(port, &raw).await;
+
+        assert_eq!(response.status, 400);
+        assert_eq!(
+            response.body,
+            "{\"ok\":false,\"error\":\"malformed request\"}"
+        );
+    }
+
+    #[tokio::test]
+    async fn header_read_timeout_closes_the_connection() {
+        // 把头读取总截止时间调到 150ms：不必真等 10s。
+        let options = ServerOptions {
+            timeouts: ServerTimeouts {
+                header_read: Duration::from_millis(150),
+                ..ServerTimeouts::default()
+            },
+            ..ServerOptions::default()
+        };
+        let (port, _app, _events) =
+            start_server_with(true, "*", options, None, Duration::from_secs(5)).await;
+
+        let mut stream = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("连接桥");
+        // 只发一半的头，然后什么都不发。
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1")
+            .await
+            .expect("写入半截请求");
+        stream.flush().await.expect("刷新");
+
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk))
+                .await
+                .expect("连接应当被服务端关闭")
+                .expect("读取响应");
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        assert!(buffer.is_empty(), "超时前不应返回任何响应: {buffer:?}");
     }
 
     #[test]
-    fn poll_error_status_maps_streaming_to_conflict() {
-        assert_eq!(poll_error_status("client is streaming"), 409);
-        assert_eq!(poll_error_status("非法 clientId: 中文"), 400);
+    fn error_body_keeps_the_contract_field_order() {
+        // 协议契约逐字写的是 `{"ok":false,"error":"..."}`。
+        assert_eq!(
+            error_body("too many requests"),
+            "{\"ok\":false,\"error\":\"too many requests\"}"
+        );
+        assert_eq!(STREAMING_ERROR, "client is streaming");
     }
 
     #[test]

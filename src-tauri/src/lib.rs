@@ -177,7 +177,7 @@ pub struct BridgeState {
 }
 
 /// 桥启动后的句柄（由 [`start`] 返回，并通过 `app.manage` 登记）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BridgeHandle {
     /// 桥**实际**监听的端口（配置端口被占用时可能是系统随机分配的）。
     pub port: u16,
@@ -187,6 +187,22 @@ pub struct BridgeHandle {
     pub token: String,
     /// 描述文件的实际路径。
     pub descriptor_path: PathBuf,
+}
+
+/// 手写 `Debug`：**令牌必须脱敏**。
+///
+/// `BridgeHandle` 会被 `app.manage` 登记，也会出现在各种日志与错误上下文里；
+/// 派生出来的 `Debug` 会把令牌原样打出来（令牌一泄露就能调用应用的全部命令）。
+impl std::fmt::Debug for BridgeHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("BridgeHandle")
+            .field("port", &self.port)
+            .field("url", &self.url)
+            .field("token", &"<redacted>")
+            .field("descriptor_path", &self.descriptor_path)
+            .finish()
+    }
 }
 
 /// `tauri-plugin-web-dev-bridge` 的构建器。
@@ -472,10 +488,10 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
         app: app_id.clone(),
         started_at,
     };
-    if let Err(reason) = descriptor::write(&descriptor_path, &descriptor) {
+    if let Err(source) = descriptor::write_atomic(&descriptor_path, &descriptor) {
         let error = BridgeError::Descriptor {
             path: descriptor_path.clone(),
-            source: std::io::Error::other(reason),
+            source,
         };
         eprintln!("[web-dev-bridge] 启动失败: {error}");
         return Err(error);
@@ -491,8 +507,6 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
         invoke_key: Some(app.invoke_key().to_string()),
         webview_label: config.webview_label.clone(),
         timeout: config.timeout,
-        token: token.clone(),
-        require_token: config.require_token,
         started_at,
         app_id,
     };
@@ -516,7 +530,14 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
                 return;
             }
         };
-        server::run(listener, config, context).await;
+        server::run(
+            listener,
+            config,
+            context,
+            token,
+            server::ServerOptions::default(),
+        )
+        .await;
     });
 
     log::info!("[web-dev-bridge] 已启动 → {url}（POST /invoke、GET /events、GET /health）");
@@ -627,6 +648,28 @@ mod tests {
             resolve_app_id("   ".to_string(), "example".to_string()),
             "example"
         );
+    }
+
+    #[test]
+    fn handle_debug_redacts_the_token() {
+        let token = "b".repeat(64);
+        let handle = BridgeHandle {
+            port: 6222,
+            url: "http://127.0.0.1:6222".to_string(),
+            token: token.clone(),
+            descriptor_path: PathBuf::from("/tmp/bridge.json"),
+        };
+
+        let rendered = format!("{handle:?}");
+        assert!(
+            !rendered.contains(&token),
+            "Debug 输出泄露了令牌: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"));
+        // 其余字段照常输出。
+        assert!(rendered.contains("6222"));
+        assert!(rendered.contains("http://127.0.0.1:6222"));
+        assert!(rendered.contains("bridge.json"));
     }
 
     #[test]
