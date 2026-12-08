@@ -99,15 +99,11 @@ pub(crate) enum InvokeOutcome {
     Raw(Vec<u8>),
 }
 
-/// 执行一次来自浏览器的调用。
+/// 处理事件插件的命令（`listen` / `unlisten`）。
 ///
-/// 返回 `Ok(value)` 表示命令成功，`Err(value)` 表示命令失败（与 Tauri IPC 的
-/// 成功/失败语义一一对应）。
-///
-/// 这是**兼容入口**（无请求头、参数只能是 JSON）。服务端走
-/// [`invoke_with_headers`]，它额外支持原始字节参数、请求头透传，
-/// 以及二进制响应。
-pub(crate) async fn invoke<R: Runtime>(
+/// 这两个命令由**桥自己的注册表**处理，**不经过** IPC 合成路径
+/// （它们不是应用的业务命令，而是桥自己的协议）。
+fn invoke_event_command<R: Runtime>(
     context: &BridgeContext<R>,
     cmd: &str,
     args: Value,
@@ -115,9 +111,7 @@ pub(crate) async fn invoke<R: Runtime>(
 ) -> Result<Value, Value> {
     // 事件命令走桥自己的注册表，必须先确认 clientId 合法：
     // 它是客户端可控的输入，会作为客户端表的键。
-    if cmd == EVENT_LISTEN_CMD || cmd == EVENT_UNLISTEN_CMD {
-        EventRegistry::<R>::validate_client_id(client_id).map_err(Value::String)?;
-    }
+    EventRegistry::<R>::validate_client_id(client_id).map_err(Value::String)?;
 
     match cmd {
         EVENT_LISTEN_CMD => {
@@ -149,24 +143,43 @@ pub(crate) async fn invoke<R: Runtime>(
             }
             Ok(Value::Null)
         }
-        _ => {
-            match dispatch_ipc(
-                context,
-                cmd,
-                InvokeArgs::Json(args),
-                client_id,
-                &HeaderMap::new(),
-            )
-            .await?
-            {
-                InvokeOutcome::Json(value) => Ok(value),
-                // 兼容入口没有 `encoding` 标记，只能给出一个字符串。
-                // 需要完整语义（base64 信封）请用 [`invoke_with_headers`]。
-                InvokeOutcome::Raw(bytes) => {
-                    Ok(Value::String(String::from_utf8_lossy(&bytes).to_string()))
-                }
-            }
-        }
+        // 调用方只会把事件命令传进来。
+        _ => Err(Value::String(format!("不是事件命令: {cmd}"))),
+    }
+}
+
+/// **兼容入口**（无请求头、参数只能是 JSON）。
+///
+/// ⚠️ **只在测试里使用**（`#[cfg(test)]`）：它对 `Raw` 响应做
+/// `String::from_utf8_lossy`——那是**有损**的语义降级
+/// （二进制响应被当成 UTF-8 文本，非法字节变成 U+FFFD）。
+///
+/// 生产路径走 [`invoke_with_headers`]：它保留原始字节，
+/// 并由服务端包成 `{ data: <base64>, encoding: "base64" }` 信封。
+#[cfg(test)]
+pub(crate) async fn invoke<R: Runtime>(
+    context: &BridgeContext<R>,
+    cmd: &str,
+    args: Value,
+    client_id: &str,
+) -> Result<Value, Value> {
+    if cmd == EVENT_LISTEN_CMD || cmd == EVENT_UNLISTEN_CMD {
+        return invoke_event_command(context, cmd, args, client_id);
+    }
+
+    match dispatch_ipc(
+        context,
+        cmd,
+        InvokeArgs::Json(args),
+        client_id,
+        &HeaderMap::new(),
+    )
+    .await?
+    {
+        InvokeOutcome::Json(value) => Ok(value),
+        // 兼容入口没有 `encoding` 标记，只能给出一个字符串。
+        // 需要完整语义（base64 信封）请用 [`invoke_with_headers`]。
+        InvokeOutcome::Raw(bytes) => Ok(Value::String(String::from_utf8_lossy(&bytes).to_string())),
     }
 }
 
@@ -184,9 +197,7 @@ pub(crate) async fn invoke_with_headers<R: Runtime>(
         let json = args
             .into_json()
             .ok_or_else(|| Value::String("事件命令不支持原始字节参数".to_string()))?;
-        return invoke(context, cmd, json, client_id)
-            .await
-            .map(InvokeOutcome::Json);
+        return invoke_event_command(context, cmd, json, client_id).map(InvokeOutcome::Json);
     }
     dispatch_ipc(context, cmd, args, client_id, headers).await
 }

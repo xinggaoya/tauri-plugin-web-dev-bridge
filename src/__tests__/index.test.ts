@@ -150,6 +150,74 @@ describe('installWebDevBridge', () => {
     expect(scope.__TAURI_DEV_BRIDGE__).toBe(first)
   })
 
+  it('sessionStorage 不可用时，invoke 与事件轮询使用同一个 clientId', async () => {
+    // 回归：sessionStorage 不可用（隐私模式 / 沙箱 iframe / 存储被禁用）时，
+    // `getClientId()` 每次调用都会**新生成**一个随机 id。
+    // 若传输层每次请求都重新取一次，句柄里的 id、`/invoke` 用的 id、
+    // `/events` 用的 id 三者互不相同 → Rust 侧订阅注册在 B、浏览器轮询 C
+    // → **一条事件都收不到且没有任何报错**。
+    const hadOwn = Object.prototype.hasOwnProperty.call(globalThis, 'sessionStorage')
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      get() {
+        throw new Error('sessionStorage is disabled')
+      },
+    })
+
+    try {
+      const invokeBodies: Record<string, unknown>[] = []
+      const eventUrls: string[] = []
+      const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url.includes('/invoke')) {
+          invokeBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, data: 1 }),
+          } as unknown as Response
+        }
+        if (url.includes('/events')) {
+          eventUrls.push(url)
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, cursor: 1, dropped: 0, events: [] }),
+          } as unknown as Response
+        }
+        return { ok: false, status: 404, json: async () => ({}) } as unknown as Response
+      }) as unknown as typeof fetch
+
+      const handle = installWebDevBridge({ baseUrl: 'http://127.0.0.1:6222', fetchImpl })
+      const internals = scope.__TAURI_INTERNALS__ as {
+        invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>
+        transformCallback(callback: (payload: unknown) => void): number
+      }
+
+      const handlerId = internals.transformCallback(() => undefined)
+      await internals.invoke('plugin:event|listen', { event: 'traffic-data', handler: handlerId })
+
+      await vi.waitFor(() => {
+        expect(eventUrls.length).toBeGreaterThan(0)
+      })
+
+      const invokeClientId = invokeBodies[0]?.clientId
+      const eventsClientId = new URL(eventUrls[0]).searchParams.get('client')
+
+      expect(invokeClientId).toBe(handle.clientId)
+      expect(eventsClientId).toBe(handle.clientId)
+
+      handle.dispose()
+    } finally {
+      if (hadOwn && original) {
+        Object.defineProperty(globalThis, 'sessionStorage', original)
+      } else {
+        delete (globalThis as unknown as Record<string, unknown>).sessionStorage
+      }
+    }
+  })
+
   it('webviewLabel 决定 metadata.currentWebview.label', () => {
     const { fetchImpl } = createBridgeFetch()
 

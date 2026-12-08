@@ -41,6 +41,16 @@ export declare class BridgeTimeoutError extends Error {
 }
 /** 传输层的构造参数。 */
 export interface BridgeTransportOptions {
+    /**
+     * 本客户端的标识（`clientId`）。
+     *
+     * **必须由调用方取一次后传进来**，传输层内部**不再**自己取：
+     * `getClientId()` 在 sessionStorage 不可用时（隐私模式 / 沙箱 iframe /
+     * 存储被禁用）每次调用都会**新生成**一个随机 id。若传输层每次请求都重新取，
+     * 句柄里的 id、`/invoke` 用的 id、`/events` 用的 id 三者互不相同 →
+     * Rust 侧把订阅注册在 B、浏览器却轮询 C → **一条事件都收不到且无任何报错**。
+     */
+    clientId: string;
     /** 解析桥的描述信息（由 `index.ts` 负责缓存与失效）。 */
     resolveDescriptor: () => Promise<BridgeDescriptor | null>;
     /** 注入的 fetch 实现（测试用）。 */
@@ -59,6 +69,7 @@ export interface BridgeTransportOptions {
  * - 事件流走 `GET /events`（短轮询，避免长连接让自动化工具的 networkidle 判定无法达成）。
  */
 export declare class BridgeTransport {
+    private readonly clientId;
     private readonly resolveDescriptor;
     private readonly fetchImpl?;
     private readonly invalidate?;

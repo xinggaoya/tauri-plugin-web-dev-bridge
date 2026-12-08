@@ -1,5 +1,4 @@
 import { BRIDGE_TOKEN_HEADER, DEFAULT_INVOKE_TIMEOUT_MS } from './constants';
-import { getClientId } from './discovery';
 import { base64ToArrayBuffer, serializeInvokeArgs } from './serialize';
 import { createTimeout } from './timeout';
 /** 默认的事件轮询间隔（毫秒）。 */
@@ -103,6 +102,16 @@ function isAbortError(error, signal) {
  *
  * 超时**不算**失效：桥可能完全正常，只是这次请求太慢。
  * 重试会让仍在执行的写命令跑第二遍。
+ *
+ * ## 关于 `403`
+ *
+ * `403` 也会触发一次「失效 + 重新发现 + 重试」，但它**也可能**来自
+ * `Host` / `Origin` 不匹配（见 protocol.md §1.4 / §1.5）——
+ * 那种情况下重试**必然**同样失败（重试的是同一条逻辑，只是换了端口）。
+ * 这是**有意的取舍**：`403` 在实践中绝大多数意味着「令牌/端口已过期」
+ * （桥重启后旧令牌失效），而 `Host` / `Origin` 不匹配是**配置错误**，
+ * 用户会从错误信息里直接看到 `forbidden host` / `forbidden origin`，
+ * 多这一次重试的代价（一次额外的发现请求）可以接受。
  */
 function isStaleDescriptorError(error) {
     if (error instanceof BridgeTimeoutError)
@@ -121,6 +130,12 @@ function isStaleDescriptorError(error) {
  */
 export class BridgeTransport {
     constructor(options) {
+        Object.defineProperty(this, "clientId", {
+            enumerable: true,
+            configurable: true,
+            writable: true,
+            value: void 0
+        });
         Object.defineProperty(this, "resolveDescriptor", {
             enumerable: true,
             configurable: true,
@@ -151,6 +166,7 @@ export class BridgeTransport {
             writable: true,
             value: void 0
         });
+        this.clientId = options.clientId;
         this.resolveDescriptor = options.resolveDescriptor;
         this.fetchImpl = options.fetchImpl;
         this.invalidate = options.invalidate;
@@ -221,86 +237,113 @@ export class BridgeTransport {
     }
     async performInvoke(descriptor, cmd, args, options) {
         const payload = serializeInvokeArgs(args);
-        const body = { cmd, clientId: getClientId(), ...payload };
+        const body = { cmd, clientId: this.clientId, ...payload };
         if (options?.headers && Object.keys(options.headers).length > 0) {
             body.headers = { ...options.headers };
         }
         const timeout = createTimeout(this.timeoutMs);
-        let response;
         try {
-            response = await this.fetch(`${descriptor.url}/invoke`, {
-                method: 'POST',
-                headers: this.buildHeaders(descriptor, true),
-                body: JSON.stringify(body),
-                signal: timeout.signal,
-            });
+            let response;
+            try {
+                response = await this.fetch(`${descriptor.url}/invoke`, {
+                    method: 'POST',
+                    headers: this.buildHeaders(descriptor, true),
+                    body: JSON.stringify(body),
+                    signal: timeout.signal,
+                });
+            }
+            catch (error) {
+                if (isAbortError(error, timeout.signal)) {
+                    throw new BridgeTimeoutError(`[web-dev-bridge] 命令 ${cmd} 超时（${this.timeoutMs}ms）后中止：` +
+                        `请求可能仍在后端执行，请勿盲目重试。`, this.timeoutMs, error);
+                }
+                throw new BridgeNetworkError(`[web-dev-bridge] 命令 ${cmd} 请求失败：${describeError(error)}`, error);
+            }
+            if (response.status === 401 || response.status === 403) {
+                throw new BridgeHttpError(`[web-dev-bridge] 命令 ${cmd} 被拒绝：HTTP ${response.status}`, response.status);
+            }
+            if (!response.ok) {
+                throw new BridgeHttpError(`[web-dev-bridge] 命令 ${cmd} 失败：HTTP ${response.status}`, response.status);
+            }
+            const envelope = await this.readEnvelope(response, cmd, timeout.signal);
+            if (!envelope.ok) {
+                // `error` 缺失时 `throw undefined` 对调用方毫无意义，抛一个真正的 Error。
+                if (envelope.error === undefined) {
+                    throw new Error(`[web-dev-bridge] 命令 ${cmd} 失败：桥没有返回错误负载。`);
+                }
+                throw envelope.error;
+            }
+            if (envelope.encoding === 'base64' && typeof envelope.data === 'string') {
+                return base64ToArrayBuffer(envelope.data);
+            }
+            return envelope.data;
         }
         catch (error) {
+            // 响应体没读完就被中止：按「超时」处理（而不是「无法解析的响应」）。
+            if (error instanceof BridgeTimeoutError)
+                throw error;
             if (isAbortError(error, timeout.signal)) {
                 throw new BridgeTimeoutError(`[web-dev-bridge] 命令 ${cmd} 超时（${this.timeoutMs}ms）后中止：` +
                     `请求可能仍在后端执行，请勿盲目重试。`, this.timeoutMs, error);
             }
-            throw new BridgeNetworkError(`[web-dev-bridge] 命令 ${cmd} 请求失败：${describeError(error)}`, error);
+            throw error;
         }
         finally {
+            // 超时定时器必须在**读完响应体之后**才清理：
+            // 响应头到达不代表响应体读完——慢速响应体同样要被超时中止。
             timeout.clear();
         }
-        if (response.status === 401 || response.status === 403) {
-            throw new BridgeHttpError(`[web-dev-bridge] 命令 ${cmd} 被拒绝：HTTP ${response.status}`, response.status);
-        }
-        if (!response.ok) {
-            throw new BridgeHttpError(`[web-dev-bridge] 命令 ${cmd} 失败：HTTP ${response.status}`, response.status);
-        }
-        const envelope = await this.readEnvelope(response, cmd);
-        if (!envelope.ok) {
-            // `error` 缺失时 `throw undefined` 对调用方毫无意义，抛一个真正的 Error。
-            if (envelope.error === undefined) {
-                throw new Error(`[web-dev-bridge] 命令 ${cmd} 失败：桥没有返回错误负载。`);
-            }
-            throw envelope.error;
-        }
-        if (envelope.encoding === 'base64' && typeof envelope.data === 'string') {
-            return base64ToArrayBuffer(envelope.data);
-        }
-        return envelope.data;
     }
     async performPollEvents(descriptor, since) {
-        const url = `${descriptor.url}/events?client=${encodeURIComponent(getClientId())}&since=${since}`;
+        const url = `${descriptor.url}/events?client=${encodeURIComponent(this.clientId)}&since=${since}`;
         const timeout = createTimeout(this.timeoutMs);
-        let response;
         try {
-            response = await this.fetch(url, {
-                method: 'GET',
-                headers: this.buildHeaders(descriptor, false),
-                signal: timeout.signal,
-            });
-        }
-        catch (error) {
-            if (isAbortError(error, timeout.signal)) {
-                throw new BridgeTimeoutError(`[web-dev-bridge] 拉取事件超时（${this.timeoutMs}ms）后中止。`, this.timeoutMs, error);
+            let response;
+            try {
+                response = await this.fetch(url, {
+                    method: 'GET',
+                    headers: this.buildHeaders(descriptor, false),
+                    signal: timeout.signal,
+                });
             }
-            throw new BridgeNetworkError(`[web-dev-bridge] 拉取事件失败：${describeError(error)}`, error);
+            catch (error) {
+                if (isAbortError(error, timeout.signal)) {
+                    throw new BridgeTimeoutError(`[web-dev-bridge] 拉取事件超时（${this.timeoutMs}ms）后中止。`, this.timeoutMs, error);
+                }
+                throw new BridgeNetworkError(`[web-dev-bridge] 拉取事件失败：${describeError(error)}`, error);
+            }
+            if (response.status === 409) {
+                throw new BridgeHttpError('[web-dev-bridge] 拉取事件失败：HTTP 409（该客户端正处于流式模式）', 409);
+            }
+            if (response.status === 401 || response.status === 403) {
+                throw new BridgeHttpError(`[web-dev-bridge] 拉取事件被拒绝：HTTP ${response.status}`, response.status);
+            }
+            if (!response.ok) {
+                throw new BridgeHttpError(`[web-dev-bridge] 拉取事件失败：HTTP ${response.status}`, response.status);
+            }
+            let body;
+            try {
+                body = (await response.json());
+            }
+            catch (error) {
+                // 响应体没读完就被中止：按「超时」处理。
+                if (isAbortError(error, timeout.signal)) {
+                    throw new BridgeTimeoutError(`[web-dev-bridge] 拉取事件超时（${this.timeoutMs}ms）后中止。`, this.timeoutMs, error);
+                }
+                throw error;
+            }
+            return {
+                cursor: typeof body.cursor === 'number' ? body.cursor : since,
+                dropped: typeof body.dropped === 'number' ? body.dropped : 0,
+                events: Array.isArray(body.events) ? body.events : [],
+            };
         }
         finally {
+            // 同 `performInvoke`：清理时机在**读完响应体之后**。
             timeout.clear();
         }
-        if (response.status === 409) {
-            throw new BridgeHttpError('[web-dev-bridge] 拉取事件失败：HTTP 409（该客户端正处于流式模式）', 409);
-        }
-        if (response.status === 401 || response.status === 403) {
-            throw new BridgeHttpError(`[web-dev-bridge] 拉取事件被拒绝：HTTP ${response.status}`, response.status);
-        }
-        if (!response.ok) {
-            throw new BridgeHttpError(`[web-dev-bridge] 拉取事件失败：HTTP ${response.status}`, response.status);
-        }
-        const body = (await response.json());
-        return {
-            cursor: typeof body.cursor === 'number' ? body.cursor : since,
-            dropped: typeof body.dropped === 'number' ? body.dropped : 0,
-            events: Array.isArray(body.events) ? body.events : [],
-        };
     }
-    async readEnvelope(response, cmd) {
+    async readEnvelope(response, cmd, signal) {
         try {
             const envelope = (await response.json());
             if (!envelope || typeof envelope !== 'object') {
@@ -309,6 +352,9 @@ export class BridgeTransport {
             return envelope;
         }
         catch (error) {
+            // 超时中止：原样抛出，由上层统一归类为「超时」而不是「无法解析的响应」。
+            if (signal && isAbortError(error, signal))
+                throw error;
             throw new Error(`[web-dev-bridge] 命令 ${cmd} 返回了无法解析的响应：${describeError(error)}`);
         }
     }

@@ -178,6 +178,8 @@
   静默当 0 处理会把全部积压事件重放一遍；
 - `cursor` 是**下次拉取要带的游标**（单调递增）；
 - `dropped` 是**自该客户端上次成功 poll 以来**因队列溢出被丢弃的事件数；
+  **只统计「从未投递给浏览器」的事件**——已投递的事件在投递后就会从队列里移除，
+  既不占用队列容量，也不计入 `dropped`（否则前端会报「假的丢事件告警」）；
 - `events[].payload` 是 JSON 值（不是字符串）。
 
 ### 2.4 `GET /events/stream?client=<id>`（SSE，辅助通道）
@@ -230,7 +232,12 @@ data: {"dropped":7}\n\n
 - **独立窗口（非视图窗口）与子 webview 需要 tauri 的 `unstable` 特性**，
   本插件**没有开启**（开启会通过 feature unification 影响消费方）。
   因此这两类目标解析不到，会返回**明确的错误**（`target not found: ...`），
-  而不是静默地收不到事件。
+  而不是静默地收不到事件；
+- ⚠️ **`Any` 同样只覆盖「视图窗口」**：`Any` 展开出来的 Rust 监听目标是
+  `App` + 每个**视图窗口**（`WebviewWindow`）的 `Window` / `Webview` / `WebviewWindow`。
+  **独立窗口与子 webview 不在其中**——因此发往这些目标的**定向 emit 收不到，
+  而且不报错**（`Any` 订阅不会因此失败，只是覆盖不到）。
+  需要覆盖它们，请让应用把事件 `emit` 到 `App` 或某个视图窗口。
 
 事件名规则：非空、长度 ≤ 200 字符、每个字符满足
 `char::is_alphanumeric() || matches!(c, '-' | '/' | ':' | '_')`（与 tauri 的
@@ -262,7 +269,23 @@ data: {"dropped":7}\n\n
 | 单客户端队列 | 1024；溢出时**丢最旧**的 | `events.rs` 的 `DEFAULT_QUEUE_CAPACITY` |
 | 溢出可见性 | 通过 `/events` 的 `dropped` 字段暴露 | `events.rs` 的 `dropped_since_poll` |
 
-### 3.4 poll 与 SSE 互斥
+### 3.4 清扫（sweep）的实际触发条件
+
+空闲淘汰（TTL）不是由后台定时器驱动的，而是**搭车**在客户端活动上：
+
+| 触发点 | 说明 |
+| --- | --- |
+| `poll`（`GET /events`） | 最常见的触发点 |
+| `listen`（`plugin:event\|listen`） | 订阅时顺带清扫一次 |
+| `claim_stream`（`GET /events/stream`） | 认领 SSE 流时顺带清扫一次 |
+
+每次触发都会先看**节流间隔**（30s）：距上次清扫不足 30s 就直接跳过。
+
+> ⚠️ **实际后果**：如果**所有**客户端都停止活动（没有 `poll` / `listen` / `claim_stream`），
+> 清扫就**不会**发生——陈旧客户端会一直留到**下一个**客户端活动为止。
+> 也就是说，“空闲 300s 后淘汰”实际上是“空闲 300s 且**之后**有人活动时淘汰”。
+
+### 3.5 poll 与 SSE 互斥
 
 同一个客户端**要么**走短轮询，**要么**走 SSE，不能两者兼用（否则同一批事件会被重复消费）。
 
@@ -427,6 +450,19 @@ Rust 侧还有一层**兜底校验**：
 **已认领的 callback id 不自动释放**：channel 可以在命令返回之后继续推送消息，
 提前释放会让后续消息丢失（页面刷新时整张表自然作废）。
 
+### 4.8 已知竞态：认领脚本是**异步**投递的
+
+桥在派发命令**之前**用 `webview.eval(认领脚本)` 在真实 webview 里登记 callback id，
+但 `eval` 是**异步投递**的：命令返回后，认领脚本**可能还没真正执行**。
+
+若命令在认领生效**之前**就推送了第一条 Channel 数据，
+这条消息会走官方的 `runCallback`——而浏览器侧根本没有这个 id 的回调，
+于是它被**丢弃**（表现为该客户端漏掉了 Channel 的第一条消息）。
+
+- **概率低**：认领脚本是同步的一段 JS，而命令通常要经过参数反序列化与业务逻辑；
+- **只影响第一条**：认领一旦生效，后续消息都正常；
+- **不报错**：这是官方回调分发机制的既有行为，本插件没有改变它。
+
 ---
 
 ## 5. 二进制与编码
@@ -438,11 +474,29 @@ Rust 侧还有一层**兜底校验**：
 
 前端序列化规则与官方 IPC 对齐：
 
-- 顶层 `Uint8Array` / `ArrayBuffer` / TypedArray → `argsBase64`；
-- 顶层 `Array` → `argsBase64`（JSON 序列化后的字节）；
+- 顶层 `Uint8Array` / `ArrayBuffer` / TypedArray → `argsBase64`（**真实字节**）；
+- 顶层 `Array` → `argsBase64`（JSON 序列化后的字节，见下方 5.1）；
 - 嵌套的 `Uint8Array` / `ArrayBuffer` → **数字数组**（与官方一致）；
 - `Map` → 普通对象；
 - 带 `__TAURI_TO_IPC_KEY__` 的对象 → 调用该方法。
+
+### 5.1 与官方 IPC 的一处**有意偏离**：顶层 `Array`
+
+| 项 | 官方 IPC | 本插件 |
+| --- | --- | --- |
+| 顶层 `Array` 的字节 | `String(array)` 的**原始字节**（`[1,2,3]` → `1,2,3`） | **JSON 文本**的字节（`[1,2,3]` → `[1,2,3]`） |
+
+官方把顶层 `Array` 当成「原始 body」，序列化方式是 `String(array)`——
+得到的**不是**合法 JSON（`1,2,3`）。本插件**有意偏离**：
+统一按 JSON 文本编码，桥侧还原后仍然能拿到一个 JSON 数组。
+
+- **为什么不改回官方行为**：改成 `String(array)` 是**破坏性变更**——
+  已经按本插件约定传数组的页面会突然拿到无法解析的负载。
+- **需要真正的二进制参数怎么办**：传 `Uint8Array` / `ArrayBuffer`。
+  这两条走 `argsBase64` 且**是真实字节**（没有 base64 编码的 JSON 文本），
+  与官方语义完全一致（见上表第一行）。
+- 行为由测试钉住：`src/__tests__/serialize.test.ts` 的
+  「顶层 Array 传的是 **JSON 文本**的字节（有意偏离官方的 String(array)）」。
 
 ---
 
@@ -685,6 +739,35 @@ Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post -Headers $headers `
 | `409` | 立即**停止**轮询并告警（客户端正处于流式模式） |
 | `dropped > 0` | 告警**一次**；恢复到 `dropped === 0` 之后**允许再次告警** |
 | `convertFileSrc` | **原样返回路径**（浏览器里没有 `asset://` 协议，无法真正转换） |
+
+### 10.1 三种传输层错误类型
+
+传输层抛出的异常分三类，**均未从包的主入口导出**
+（避免破坏 `dist/` 的导出面），用 `error.name` 区分：
+
+| `error.name` | 何时抛 | 额外信息 | 会触发「失效 + 重新发现 + 重试」吗 |
+| --- | --- | --- | --- |
+| `BridgeTimeoutError` | 请求被超时中止（`timeoutMs`，默认 35000） | `error.timeoutMs`（阈值）、`error.originalError` | **不会**（超时≠描述信息失效，重试会让写命令跑两遍） |
+| `BridgeHttpError` | 桥返回了非 2xx | `error.status`（HTTP 状态码） | `401` / `403` 会；其它状态码不会 |
+| `BridgeNetworkError` | `fetch` 本身抛错（桥不可达等） | `error.originalError` | **会** |
+
+```ts
+try {
+  await invoke('save')
+} catch (error) {
+  switch ((error as { name?: string }).name) {
+    case 'BridgeTimeoutError':
+      // 命令可能仍在后端执行，**不要**盲目重试。
+      break
+    case 'BridgeHttpError':
+      console.warn('HTTP 状态码：', (error as { status?: number }).status)
+      break
+    case 'BridgeNetworkError':
+      // 桥不可达；传输层已自动重试过一次。
+      break
+  }
+}
+```
 
 > `BridgeTimeoutError` **没有**从包的主入口导出（避免破坏 `dist/` 的导出面）。
 > 用 `error.name === 'BridgeTimeoutError'` 识别它。

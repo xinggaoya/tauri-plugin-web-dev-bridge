@@ -301,9 +301,16 @@ impl ClientState {
             .cloned()
             .collect();
 
-        // 清理已投递的事件，避免队列无限增长。
+        // 清理**本次投递到的**那批事件，避免队列无限增长。
+        //
+        // ⚠️ 必须按「本次投递到的最大 seq」清理，**不能**按 `since` 清理：
+        // 按 `since` 清理会把本次刚投递出去的事件**留在队列里**，
+        // 于是下一次溢出时最先被挤掉的就是**已投递**的事件，
+        // `dropped_since_poll` 于是无差别 +1——前端会收到「假的丢事件告警」，
+        // 而真实丢失反而被掩盖（1024 的待投递容量被上一批事件占着）。
+        let delivered_to = events.last().map(|event| event.seq).unwrap_or(since);
         while let Some(front) = self.queue.front() {
-            if front.seq > since {
+            if front.seq > delivered_to {
                 break;
             }
             self.queue.pop_front();
@@ -1686,6 +1693,50 @@ mod tests {
         assert_eq!(outcome.events.len(), 2);
         assert_eq!(outcome.dropped, 1);
         assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+    }
+
+    #[test]
+    fn overflow_after_poll_does_not_count_delivered_events_as_dropped() {
+        // 回归：已投递的事件**不该**继续占着队列。
+        //
+        // 旧实现按 `since` 清理队列，于是本次刚投递的那批事件仍留在队列里；
+        // 下一次溢出时最先被挤掉的就是**已投递**的事件，
+        // `dropped` 于是无差别 +1——前端会报「假的丢事件告警」，
+        // 而真实丢失反而被掩盖（1024 的容量被上一批事件占着）。
+        let app = mock_app();
+        let registry = EventRegistry::with_options(
+            app.handle().clone(),
+            ClientOptions {
+                queue_capacity: 4,
+                ..ClientOptions::default()
+            },
+        );
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+
+        for index in 0..3 {
+            app.emit("tick", serde_json::json!({ "n": index }))
+                .expect("触发事件");
+        }
+
+        let first = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(first.events.len(), 3);
+        assert_eq!(first.dropped, 0);
+
+        // 再发 3 条：队列容量 4，已投递的 3 条**不应该**继续占用队列。
+        for index in 3..6 {
+            app.emit("tick", serde_json::json!({ "n": index }))
+                .expect("触发事件");
+        }
+
+        let second = registry.poll("client-a", first.cursor).expect("轮询");
+        assert_eq!(second.events.len(), 3, "三条新事件都应收到");
+        assert_eq!(
+            second.dropped, 0,
+            "已投递的事件被挤掉不算真实丢弃，`dropped` 必须是 0"
+        );
     }
 
     #[test]

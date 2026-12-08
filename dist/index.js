@@ -42,6 +42,11 @@ export function installWebDevBridge(options = {}) {
             dispose: () => undefined,
         };
     }
+    // 客户端标识**只取一次**：sessionStorage 不可用时（隐私模式 / 沙箱 iframe /
+    // 存储被禁用）`getClientId()` 每次调用都会新生成一个随机 id。
+    // 若后续各处再取一次，句柄里的 id、`/invoke` 用的 id、`/events` 用的 id
+    // 三者互不相同 → Rust 侧订阅注册在一个客户端、浏览器轮询另一个客户端
+    // → **一条事件都收不到且没有任何报错**。
     const clientId = getClientId();
     let cached = null;
     let pending = null;
@@ -76,6 +81,7 @@ export function installWebDevBridge(options = {}) {
         return pending;
     };
     const transport = new BridgeTransport({
+        clientId,
         resolveDescriptor,
         fetchImpl: options.fetchImpl,
         invalidate,

@@ -37,9 +37,11 @@
 //!   「the package … does not have a test target」。
 //!
 //! cargo 没有「只作用于 lib 单元测试 harness」的链接参数指令，
-//! 因此这里保留无限定写法：它会一并落到 cdylib / staticlib 上，
-//! 但那只是往 DLL 里多嵌一份无害的清单资源（DLL 的清单不参与宿主进程的
-//! 激活上下文，`Microsoft.Windows.Common-Controls` v6 又是系统 SxS 组件），
+//! 因此这里保留无限定写法：它会一并落到本 crate 产出的**所有**编译目标上。
+//!
+//! 本插件的 `crate-type` 是 `["rlib"]`（见 `Cargo.toml`）——**不产出**
+//! `cdylib` / `staticlib`，因此实际受影响的只有本 crate 自己的测试可执行文件。
+//! （而且 `cargo:rustc-link-arg` **不会**传播给依赖方，见上文。）
 //! 换来的是单元测试可执行文件确实拿到了清单。
 
 use std::path::PathBuf;

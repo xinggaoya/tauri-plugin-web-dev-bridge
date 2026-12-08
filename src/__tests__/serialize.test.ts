@@ -71,6 +71,19 @@ describe('serializeInvokeArgs', () => {
     const decoded = new TextDecoder().decode(base64ToBytes(result.argsBase64 as string))
     expect(JSON.parse(decoded)).toEqual([1, 'two', { three: 3 }])
   })
+
+  it('顶层 Array 传的是 **JSON 文本**的字节（有意偏离官方的 String(array)）', () => {
+    // 官方 IPC 把顶层 `Array` 当成「原始 body」，序列化方式是 `String(array)`
+    // → `[1,2,3]` 变成 `'1,2,3'`（**不是**合法的 JSON）。
+    // 本插件**有意偏离**：统一走 JSON 文本，Rust 侧还原后仍能拿到 JSON 数组。
+    // 偏离的原因与影响见 docs/protocol.md §5。
+    // 需要**真实二进制**参数时请传 `Uint8Array` / `ArrayBuffer`（那两条是真实字节）。
+    const result = serializeInvokeArgs([1, 2, 3])
+    const decoded = new TextDecoder().decode(base64ToBytes(result.argsBase64 as string))
+
+    expect(decoded).toBe('[1,2,3]')
+    expect(decoded).not.toBe(String([1, 2, 3]))
+  })
 })
 
 describe('base64 编解码', () => {
