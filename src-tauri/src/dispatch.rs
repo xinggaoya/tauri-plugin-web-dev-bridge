@@ -16,6 +16,7 @@ use tauri::webview::InvokeRequest;
 use tauri::{AppHandle, EventTarget, Manager, Runtime};
 use url::Url;
 
+use crate::channel;
 use crate::events::EventRegistry;
 
 /// 事件插件的 listen 命令。浏览器侧的 shim 会把事件订阅转发到这里，
@@ -140,12 +141,24 @@ pub(crate) async fn invoke<R: Runtime>(
         EVENT_UNLISTEN_CMD => {
             // 未知 id 幂等返回 null。
             if let Some(event_id) = args.get("eventId").and_then(Value::as_u64) {
-                context.events.unlisten(client_id, event_id as u32);
+                // 越界的 id 必须**直接忽略**：`as u32` 会把 2^32 截断成 0，
+                // 于是退订到同一个客户端的**另一个**订阅上。
+                if let Ok(subscription_id) = u32::try_from(event_id) {
+                    context.events.unlisten(client_id, subscription_id);
+                }
             }
             Ok(Value::Null)
         }
         _ => {
-            match dispatch_ipc(context, cmd, InvokeArgs::Json(args), &HeaderMap::new()).await? {
+            match dispatch_ipc(
+                context,
+                cmd,
+                InvokeArgs::Json(args),
+                client_id,
+                &HeaderMap::new(),
+            )
+            .await?
+            {
                 InvokeOutcome::Json(value) => Ok(value),
                 // 兼容入口没有 `encoding` 标记，只能给出一个字符串。
                 // 需要完整语义（base64 信封）请用 [`invoke_with_headers`]。
@@ -175,7 +188,30 @@ pub(crate) async fn invoke_with_headers<R: Runtime>(
             .await
             .map(InvokeOutcome::Json);
     }
-    dispatch_ipc(context, cmd, args, headers).await
+    dispatch_ipc(context, cmd, args, client_id, headers).await
+}
+
+/// 在派发命令前认领参数里的 Channel。
+///
+/// 真实 webview 里的 Channel 消息只会投给「**认领过**」的 callback id，
+/// 因此必须在命令真正执行**之前**把 id 与浏览器客户端绑定起来，
+/// 否则命令返回后的推送会丢。
+///
+/// `eval` 以闭包传入：单元测试要能观察执行了哪些脚本
+/// （`tauri::test` 的 MockRuntime 不暴露 webview dispatcher，读不到 eval 记录）。
+fn claim_channel_ids<E>(args: &InvokeArgs, client_id: &str, eval: E)
+where
+    E: FnMut(String) -> Result<(), String>,
+{
+    let InvokeArgs::Json(value) = args else {
+        // 原始字节参数里没有 JSON 字符串，扫不出 channel id。
+        return;
+    };
+    let ids = channel::collect_channel_ids(value);
+    if ids.is_empty() {
+        return;
+    }
+    channel::claim_channels(&ids, client_id, eval);
 }
 
 /// 合成一条 IPC 消息并投喂给应用自身的命令处理器。
@@ -183,6 +219,7 @@ async fn dispatch_ipc<R: Runtime>(
     context: &BridgeContext<R>,
     cmd: &str,
     args: InvokeArgs,
+    client_id: &str,
     headers: &HeaderMap,
 ) -> Result<InvokeOutcome, Value> {
     let invoke_key = context
@@ -208,6 +245,13 @@ async fn dispatch_ipc<R: Runtime>(
         .unwrap_or_else(|_| Url::parse("tauri://localhost").expect("常量 URL 必然可解析"));
 
     let (sender, receiver) = tokio::sync::oneshot::channel();
+
+    // 先认领 Channel：必须在命令执行**之前**完成，
+    // 否则命令返回之后的 Channel 推送找不到归属的客户端。
+    claim_channel_ids(&args, client_id, |script| {
+        webview.eval(script).map_err(|error| error.to_string())
+    });
+
     let request = InvokeRequest {
         cmd: cmd.to_string(),
         callback: CallbackFn(1),
@@ -306,7 +350,8 @@ fn is_valid_header_value(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        response_body_to_outcome, sanitize_headers, validate_headers, BridgeContext, InvokeOutcome,
+        claim_channel_ids, response_body_to_outcome, sanitize_headers, validate_headers,
+        BridgeContext, InvokeArgs, InvokeOutcome,
     };
     use crate::events::EventRegistry;
     use serde_json::json;
@@ -314,7 +359,7 @@ mod tests {
     use std::time::Duration;
     use tauri::ipc::InvokeResponseBody;
     use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
-    use tauri::App;
+    use tauri::{App, Emitter};
 
     const EVENT_LISTEN_CMD: &str = "plugin:event|listen";
     const EVENT_UNLISTEN_CMD: &str = "plugin:event|unlisten";
@@ -475,5 +520,97 @@ mod tests {
         );
         assert!(map.get("x-bad name").is_none());
         assert!(map.get("x-injected").is_none());
+    }
+
+    #[tokio::test]
+    async fn unlisten_ignores_out_of_range_subscription_ids() {
+        let app = mock_app();
+        let context = mock_bridge_context(&app);
+
+        let first = super::invoke(
+            &context,
+            EVENT_LISTEN_CMD,
+            json!({ "event": "tick" }),
+            "client-a",
+        )
+        .await
+        .expect("订阅成功");
+        let second = super::invoke(
+            &context,
+            EVENT_LISTEN_CMD,
+            json!({ "event": "tick" }),
+            "client-a",
+        )
+        .await
+        .expect("订阅成功");
+        let first_id = first.as_u64().expect("订阅 id");
+        let second_id = second.as_u64().expect("订阅 id");
+        assert_ne!(first_id, second_id);
+
+        // 越界的 id：`as u32` 会把它截断成 `second_id`，
+        // 于是误退订了**另一个**订阅。越界必须直接忽略。
+        let overflow = second_id + (1u64 << 32);
+        let result = super::invoke(
+            &context,
+            EVENT_UNLISTEN_CMD,
+            json!({ "event": "tick", "eventId": overflow }),
+            "client-a",
+        )
+        .await
+        .expect("退订成功");
+        assert!(result.is_null());
+
+        // 正常退订第一个订阅后，第二个订阅仍然活着（还能收到事件）。
+        super::invoke(
+            &context,
+            EVENT_UNLISTEN_CMD,
+            json!({ "event": "tick", "eventId": first_id }),
+            "client-a",
+        )
+        .await
+        .expect("退订成功");
+
+        app.emit("tick", json!({ "n": 1 })).expect("触发事件");
+        let outcome = context.events.poll("client-a", 0).expect("轮询");
+        assert_eq!(
+            outcome.events.len(),
+            1,
+            "越界的 eventId 不应误退订同一个客户端的其它订阅"
+        );
+    }
+
+    #[test]
+    fn claim_channel_ids_evaluates_one_claim_script_per_channel() {
+        let args = InvokeArgs::Json(json!({
+            "channel": "__CHANNEL__:7",
+            "other": { "nested": "__CHANNEL__:3" },
+            "plain": "not-a-channel"
+        }));
+
+        let mut scripts = Vec::new();
+        claim_channel_ids(&args, "client-a", |script| {
+            scripts.push(script);
+            Ok(())
+        });
+
+        assert_eq!(scripts.len(), 2);
+        assert!(scripts
+            .iter()
+            .all(|script| script.contains("__TAURI_DEV_BRIDGE_CLAIM__")));
+        assert!(scripts.iter().any(|script| script.contains("(7,")));
+        assert!(scripts.iter().any(|script| script.contains("(3,")));
+        // clientId 必须以 JSON 字符串出现（不能裸拼）。
+        assert!(scripts.iter().all(|script| script.contains("\"client-a\"")));
+    }
+
+    #[test]
+    fn claim_channel_ids_ignores_raw_arguments() {
+        let args = InvokeArgs::Raw(vec![1, 2, 3]);
+        let mut scripts = Vec::new();
+        claim_channel_ids(&args, "client-a", |script| {
+            scripts.push(script);
+            Ok(())
+        });
+        assert!(scripts.is_empty());
     }
 }

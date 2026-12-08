@@ -61,9 +61,37 @@ function normalizeTarget(target: unknown): EventTargetLike {
 
 /** Channel 事件负载。 */
 interface ChannelPayload {
+  /** 目标客户端 id（Rust 侧回填，便于排查）。 */
+  clientId?: string
+  /** 真实 webview 里的 callback id。 */
   callbackId?: number
+  /** 消息负载。 */
   data?: unknown
+  /** `data` 是 base64 字符串时的编码标记。 */
   encoding?: string
+  /** 对象里逐字段的 base64 二进制（键 → base64 字符串）。 */
+  raw?: Record<string, string>
+}
+
+/**
+ * 把 `raw` 里的 base64 字段还原成 `ArrayBuffer`。
+ *
+ * 真实 webview 的 Channel 消息在小二进制路径上是 `{ message: ArrayBuffer, index }`，
+ * 而官方 IPC 序列化会把**嵌套**的 `ArrayBuffer` 变成数字数组——
+ * 因此真实 webview 里的 init script 在**投递前**就把这类字段转成 base64 放进 `raw`，
+ * 这里负责还原（`data` 的其余部分保持原样）。
+ */
+function restoreRawFields(data: unknown, raw: Record<string, string> | undefined): unknown {
+  if (!raw || typeof raw !== 'object') return data
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return data
+
+  const restored: Record<string, unknown> = { ...(data as Record<string, unknown>) }
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value === 'string') {
+      restored[key] = base64ToArrayBuffer(value)
+    }
+  }
+  return restored
 }
 
 /**
@@ -199,6 +227,8 @@ export function createTauriInternals(options: CreateInternalsOptions): TauriInte
       if (payload.encoding === 'base64' && typeof data === 'string') {
         data = base64ToArrayBuffer(data)
       }
+      // 对象里的二进制字段（`raw`）还原成 `ArrayBuffer`。
+      data = restoreRawFields(data, payload.raw)
       runCallback(callbackId, data)
       return
     }

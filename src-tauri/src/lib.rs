@@ -67,6 +67,7 @@
 //! 在 Tauri 环境下 `installWebDevBridge()` 是**空操作**，不会影响桌面端行为。
 
 mod auth;
+mod channel;
 mod descriptor;
 mod dispatch;
 mod error;
@@ -322,6 +323,18 @@ impl Plugin<Wry> for WebDevBridge {
             remove_descriptor_on_exit(app);
         }
     }
+
+    /// 往**真实 webview** 注入 Channel 桥接脚本。
+    ///
+    /// 脚本拦截回调分发：命中已认领 callback id 的消息改投给桥
+    /// （通过核心事件插件的 `plugin:event|emit` 发成应用级事件），其余走官方实现。
+    ///
+    /// 这里**没有** `invoke_handler` / `extend_api`：本插件没有自己的 ACL 权限清单，
+    /// 自定义命令在带 capability 的宿主应用里会被宿主 ACL 拒绝；
+    /// 核心事件插件的 `emit` 属于 `core:event:default`，宿主零改动即可放行。
+    fn initialization_script(&self) -> Option<String> {
+        Some(channel::init_script())
+    }
 }
 
 /// 应用退出时删除描述文件。
@@ -498,9 +511,10 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
     }
 
     // 4. 组装运行时上下文。
+    let registry = events::EventRegistry::new(app.handle().clone());
     let context = dispatch::BridgeContext {
         app: handle,
-        events: events::EventRegistry::new(app.handle().clone()),
+        events: registry.clone(),
         // invoke_key 在 App 创建时生成一次并终身不变；
         // 合成 IPC 消息必须带上它，否则会被 Webview::on_message 直接丢弃。
         // 它只在桌面 `Wry` 运行时公开，因此这里是 `Option`（见 `BridgeContext`）。
@@ -511,7 +525,20 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
         app_id,
     };
 
-    // 5. 登记句柄：重复 `start()` 会被上面的 `already_started` 挡住。
+    // 5. 注册 Channel 转发监听器。
+    //
+    //    真实 webview 的 init script 通过核心事件插件的 `plugin:event|emit`
+    //    把 Channel 消息发成应用级事件 `tauri-web-dev-bridge:channel-data`，
+    //    这里接住并写进对应客户端的队列（事件名 `__tauri_channel__`）。
+    //
+    //    监听器持有注册表的一份克隆（内部是 `Arc`，与上下文里的是同一份状态），
+    //    因此**不需要**把注册表登记成 managed state。
+    channel::register_channel_listener(&context.app.clone(), registry.clone());
+
+    // 6. 登记句柄。
+    //
+    //    `manage` 重复登记会 panic，因此这一行必须放在**所有可能失败的步骤之后**；
+    //    重复 `start()` 已经被上面的 `already_started` 挡住。
     let bridge_handle = BridgeHandle {
         port,
         url: url.clone(),
@@ -520,7 +547,7 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
     };
     app.manage(bridge_handle.clone());
 
-    // 6. 后台 accept 循环。
+    // 7. 后台 accept 循环。
     tauri::async_runtime::spawn(async move {
         // `from_std` 需要运行时的 IO 驱动，必须在异步上下文里做。
         let listener = match tokio::net::TcpListener::from_std(listener) {

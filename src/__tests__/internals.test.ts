@@ -1,8 +1,66 @@
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import { createTauriInternals } from '../internals'
 import { bytesToBase64 } from '../serialize'
 import type { BridgeTransport } from '../transport'
 import type { InvokeOptions } from '../types'
+
+/**
+ * 真实 webview 的 Channel init script。
+ *
+ * Rust 侧用 `include_str!` 嵌入的是**同一份文件**（`src-tauri/src/channel_init.js`），
+ * 因此这里求值的就是生产环境真正注入 webview 的那段脚本。
+ */
+const INIT_SCRIPT = readFileSync(
+  resolve(dirname(fileURLToPath(import.meta.url)), '../../src-tauri/src/channel_init.js'),
+  'utf8',
+)
+
+/** 核心事件插件的 emit 命令（与 Rust 侧 `EVENT_EMIT_COMMAND` 一致）。 */
+const EVENT_EMIT_COMMAND = 'plugin:event|emit'
+
+/** 真实 webview → Rust 的转发事件名（与 Rust 侧 `CHANNEL_BRIDGE_EVENT_NAME` 一致）。 */
+const CHANNEL_BRIDGE_EVENT_NAME = 'tauri-web-dev-bridge:channel-data'
+
+/** 假 `window` 的形状。 */
+interface FakeWindow {
+  __TAURI_INTERNALS__: {
+    callbacks: Map<number, unknown>
+    invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>
+  }
+  __TAURI_DEV_BRIDGE_CLAIM__?: (id: number, clientId: string) => boolean
+}
+
+/**
+ * 用假 `window` 求值 init script。
+ *
+ * 回调表里预置了一个**未认领**的 id（42），用来验证官方回调不受影响。
+ */
+function evaluateInitScript(): FakeWindow {
+  const callbacks = new Map<number, unknown>([[42, '官方回调']])
+  const invoke = vi.fn(
+    async (_cmd: string, _args?: Record<string, unknown>): Promise<unknown> => null,
+  )
+  const fakeWindow: FakeWindow = {
+    __TAURI_INTERNALS__: { callbacks, invoke },
+  }
+
+  const factory = new Function('window', INIT_SCRIPT) as (win: unknown) => void
+  factory(fakeWindow)
+  return fakeWindow
+}
+
+/** 认领一个 callback id，并返回它的转发回调。 */
+function claimChannel(
+  fakeWindow: FakeWindow,
+  id: number,
+  clientId: string,
+): (data: unknown) => void {
+  fakeWindow.__TAURI_DEV_BRIDGE_CLAIM__?.(id, clientId)
+  return fakeWindow.__TAURI_INTERNALS__.callbacks.get(id) as (data: unknown) => void
+}
 
 /** 构造一个只关心命令名与参数的假传输层。 */
 function createTransport(handlers: Record<string, unknown> = {}) {
@@ -294,6 +352,53 @@ describe('createTauriInternals', () => {
     expect(handler).toHaveBeenCalledWith({ hello: 'world' })
   })
 
+  it('__tauri_channel__ 事件带 raw 时把 base64 还原成 ArrayBuffer', () => {
+    const { transport } = createTransport()
+    const { internals, dispatchEvent } = createTauriInternals({ transport, windowLabel: 'main' })
+
+    const handler = vi.fn()
+    const callbackId = internals.transformCallback(handler)
+
+    // 真实 webview 的小二进制路径：`{ message: ArrayBuffer, index }`。
+    // init script 在投递前把 `message` 转成 base64 放进 `raw`。
+    dispatchEvent({
+      event: '__tauri_channel__',
+      payload: {
+        callbackId,
+        data: { index: 0 },
+        raw: { message: bytesToBase64(new Uint8Array([1, 2, 3])) },
+      },
+    })
+
+    expect(handler).toHaveBeenCalledTimes(1)
+    const received = handler.mock.calls[0][0] as { message: ArrayBuffer; index: number }
+    expect(received.index).toBe(0)
+    expect(received.message).toBeInstanceOf(ArrayBuffer)
+    expect(Array.from(new Uint8Array(received.message))).toEqual([1, 2, 3])
+  })
+
+  it('__tauri_channel__ 事件的 raw 不影响 data 的其余字段', () => {
+    const { transport } = createTransport()
+    const { internals, dispatchEvent } = createTauriInternals({ transport, windowLabel: 'main' })
+
+    const handler = vi.fn()
+    const callbackId = internals.transformCallback(handler)
+
+    dispatchEvent({
+      event: '__tauri_channel__',
+      payload: {
+        callbackId,
+        data: { index: 7, label: 'chunk' },
+        raw: { message: bytesToBase64(new Uint8Array([9])) },
+      },
+    })
+
+    const received = handler.mock.calls[0][0] as Record<string, unknown>
+    expect(received.label).toBe('chunk')
+    expect(received.index).toBe(7)
+    expect(received.message).toBeInstanceOf(ArrayBuffer)
+  })
+
   it('target 是字符串时按 AnyLabel 订阅', async () => {
     const { transport, invoke } = createTransport()
     const { internals } = createTauriInternals({ transport, windowLabel: 'main' })
@@ -333,5 +438,64 @@ describe('createTauriInternals', () => {
     await internals.invoke('plugin:event|listen', { event: 'traffic-data', handler: handlerId })
 
     expect(onEventSubscribed).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('真实 webview 的 Channel init script', () => {
+  it('未认领的 callback id 走官方实现', () => {
+    const fakeWindow = evaluateInitScript()
+
+    // 42 没有被认领：必须原样返回官方回调表里的东西。
+    expect(fakeWindow.__TAURI_INTERNALS__.callbacks.get(42)).toBe('官方回调')
+  })
+
+  it('已认领的 callback id 改投 plugin:event|emit', () => {
+    const fakeWindow = evaluateInitScript()
+    const deliver = claimChannel(fakeWindow, 7, 'client-a')
+
+    deliver({ progress: 42 })
+
+    expect(fakeWindow.__TAURI_INTERNALS__.invoke).toHaveBeenCalledWith(EVENT_EMIT_COMMAND, {
+      event: CHANNEL_BRIDGE_EVENT_NAME,
+      payload: { clientId: 'client-a', callbackId: 7, data: { progress: 42 } },
+    })
+  })
+
+  it('顶层 ArrayBuffer 走 encoding: base64', () => {
+    const fakeWindow = evaluateInitScript()
+    const deliver = claimChannel(fakeWindow, 7, 'client-a')
+
+    deliver(new Uint8Array([1, 2, 3]).buffer)
+
+    expect(fakeWindow.__TAURI_INTERNALS__.invoke).toHaveBeenCalledWith(EVENT_EMIT_COMMAND, {
+      event: CHANNEL_BRIDGE_EVENT_NAME,
+      payload: { clientId: 'client-a', callbackId: 7, data: 'AQID', encoding: 'base64' },
+    })
+  })
+
+  it('对象里的 ArrayBuffer 走 raw', () => {
+    const fakeWindow = evaluateInitScript()
+    const deliver = claimChannel(fakeWindow, 7, 'client-a')
+
+    // 官方 Channel 的小二进制路径：`{ message: ArrayBuffer, index }`。
+    deliver({ message: new Uint8Array([1, 2, 3]).buffer, index: 0 })
+
+    expect(fakeWindow.__TAURI_INTERNALS__.invoke).toHaveBeenCalledWith(EVENT_EMIT_COMMAND, {
+      event: CHANNEL_BRIDGE_EVENT_NAME,
+      payload: {
+        clientId: 'client-a',
+        callbackId: 7,
+        data: { index: 0 },
+        raw: { message: 'AQID' },
+      },
+    })
+  })
+
+  it('认领之前不会转发（官方回调不受影响）', () => {
+    const fakeWindow = evaluateInitScript()
+
+    // 没认领就没有转发函数：拿到的还是官方回调表里的东西。
+    expect(fakeWindow.__TAURI_INTERNALS__.callbacks.get(7)).toBeUndefined()
+    expect(fakeWindow.__TAURI_INTERNALS__.invoke).not.toHaveBeenCalled()
   })
 })
