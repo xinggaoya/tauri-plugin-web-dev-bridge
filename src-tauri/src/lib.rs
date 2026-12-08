@@ -242,12 +242,13 @@ pub fn start(app: &mut App<Wry>) -> Result<(), Box<dyn std::error::Error>> {
 
     let context = dispatch::BridgeContext {
         app: handle,
+        events: events::EventRegistry::new(app.handle().clone()),
         // invoke_key 在 App 创建时生成一次并终身不变；
         // 合成 IPC 消息必须带上它，否则会被 Webview::on_message 直接丢弃。
-        invoke_key: app.invoke_key().to_string(),
+        // 它只在桌面 `Wry` 运行时公开，因此这里是 `Option`（见 `BridgeContext`）。
+        invoke_key: Some(app.invoke_key().to_string()),
         webview_label: config.webview_label.clone(),
         timeout: config.timeout,
-        events: events::EventRegistry::new(app.handle().clone()),
     };
 
     tauri::async_runtime::spawn(async move {

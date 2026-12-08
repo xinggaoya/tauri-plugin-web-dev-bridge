@@ -19,6 +19,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 use tokio::time::{self, Duration};
 
+use tauri::Wry;
+
 use crate::dispatch::{self, BridgeContext};
 use crate::{BridgeConfig, DESCRIPTOR_FILE_NAME};
 
@@ -64,7 +66,7 @@ struct HttpRequest {
 }
 
 /// 启动桥服务。持续运行，直到进程退出。
-pub(crate) async fn run(config: BridgeConfig, context: BridgeContext) -> Result<(), String> {
+pub(crate) async fn run(config: BridgeConfig, context: BridgeContext<Wry>) -> Result<(), String> {
     let listener = bind_listener(config.port).await?;
     let local = listener
         .local_addr()
@@ -145,7 +147,7 @@ pub(crate) fn descriptor_path(config: &BridgeConfig) -> PathBuf {
 async fn handle_connection(
     mut stream: TcpStream,
     config: BridgeConfig,
-    context: BridgeContext,
+    context: BridgeContext<Wry>,
 ) -> Result<(), String> {
     let request = match read_request(&mut stream).await? {
         Some(request) => request,
@@ -178,18 +180,34 @@ async fn handle_connection(
             let since = query_param(&request.query, "since")
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0);
-            let (events, cursor) = context.events.poll(&client_id, since);
-            let body = json!({
-                "ok": true,
-                "cursor": cursor,
-                "events": events,
-            });
-            write_json(&mut stream, 200, &body, &config).await
+            match context.events.poll(&client_id, since) {
+                Ok(outcome) => {
+                    let body = json!({
+                        "ok": true,
+                        "cursor": outcome.cursor,
+                        "dropped": outcome.dropped,
+                        "events": outcome.events,
+                    });
+                    write_json(&mut stream, 200, &body, &config).await
+                }
+                // 协议契约：该客户端正处于 SSE 流模式 → 409。
+                Err(reason) => {
+                    let body = json!({ "ok": false, "error": reason });
+                    write_json(&mut stream, 409, &body, &config).await
+                }
+            }
         }
         ("GET", "/events/stream") => {
             let client_id =
                 query_param(&request.query, "client").unwrap_or_else(|| "default".to_string());
-            stream_events(stream, config, context, client_id).await
+            // 流与轮询互斥：客户端已在轮询模式时拒绝这次连接。
+            match context.events.claim_stream(&client_id) {
+                Ok(()) => stream_events(stream, config, context, client_id).await,
+                Err(reason) => {
+                    let body = json!({ "ok": false, "error": reason });
+                    write_json(&mut stream, 409, &body, &config).await
+                }
+            }
         }
         ("POST", "/invoke") => {
             let payload: InvokePayload = match serde_json::from_slice(&request.body) {
@@ -410,6 +428,7 @@ fn status_reason(status: u16) -> &'static str {
         204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
+        409 => "Conflict",
         500 => "Internal Server Error",
         _ => "Unknown",
     }
@@ -426,7 +445,7 @@ fn status_reason(status: u16) -> &'static str {
 async fn stream_events(
     mut stream: TcpStream,
     config: BridgeConfig,
-    context: BridgeContext,
+    context: BridgeContext<Wry>,
     client_id: String,
 ) -> Result<(), String> {
     let head = format!(
@@ -452,26 +471,40 @@ async fn stream_events(
     let mut cursor = 0u64;
     let mut heartbeat = time::interval(HEARTBEAT_INTERVAL);
 
-    loop {
+    let result = loop {
         tokio::select! {
             _ = time::sleep(SSE_POLL_INTERVAL) => {
-                let (events, next_cursor) = context.events.poll(&client_id, cursor);
-                cursor = next_cursor;
-                for event in events {
+                // 流模式用 `drain`：它不做 poll/stream 互斥检查（本身就是流模式）。
+                let outcome = context.events.drain(&client_id, cursor);
+                cursor = outcome.cursor;
+                let mut failure = None;
+                for event in outcome.events {
                     let data = format!(
                         "data: {{\"event\":\"{name}\",\"payload\":{payload}}}\n\n",
                         name = event.event,
                         payload = event.payload
                     );
-                    write_chunk(&mut stream, data.as_bytes()).await?;
+                    if let Err(error) = write_chunk(&mut stream, data.as_bytes()).await {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+                if let Some(error) = failure {
+                    break Err(error);
                 }
             }
             _ = heartbeat.tick() => {
                 // 注释帧：EventSource 会忽略，但能保持连接活跃。
-                write_chunk(&mut stream, b": ping\n\n").await?;
+                if let Err(error) = write_chunk(&mut stream, b": ping\n\n").await {
+                    break Err(error);
+                }
             }
         }
-    }
+    };
+
+    // 断开后释放流，允许客户端回到轮询模式。
+    context.events.release_stream(&client_id);
+    result
 }
 
 /// 以 chunked 编码写一块数据。

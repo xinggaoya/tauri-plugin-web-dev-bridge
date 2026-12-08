@@ -10,6 +10,31 @@
 //! 如果所有客户端共用一条队列，一个事件会被推送 N 次（N = 监听者数量），
 //! 浏览器侧就会收到重复事件。
 //!
+//! ## 订阅目标 → Rust 监听目标
+//!
+//! Rust 侧的 [`tauri::Listener`] 只能注册到**具体**目标上（`App` / 某个窗口 / 某个视图），
+//! 没有「任意目标」的公开入口。因此浏览器侧的订阅目标要展开成若干具体目标：
+//!
+//! | 浏览器侧目标 | 展开成的 Rust 监听目标 |
+//! | --- | --- |
+//! | `Any` | `App` + 每个视图窗口的 `Window` / `Webview` / `WebviewWindow`（新建的再补齐） |
+//! | `App` | `App` |
+//! | `Window{label}` | `Window{label}`（按**承载窗口**的 label 解析） |
+//! | `Webview{label}` | `Webview{label}`（按**视图**的 label 解析） |
+//! | `WebviewWindow{label}` | `WebviewWindow{label}` |
+//! | `AnyLabel{label}` | 匹配该标签的条目的全部可用目标 |
+//!
+//! 展开后的多个监听器会被**同一次 emit** 同时命中，桥按 payload 身份去重，
+//! 保证一条事件只入队一次（见 [`Delivery::deliver`]）。
+//!
+//! `Any` 的语义是「全收」：除了订阅当下已有的窗口/视图，还要覆盖**之后**新建的，
+//! 因此注册表会监听 tauri 的 `tauri://window-created` / `tauri://webview-created`，
+//! 收到后重新扫描并补齐缺失标签的监听器。
+//!
+//! 解析用的是**稳定** API（`Manager::get_webview_window` / `Manager::webview_windows`）；
+//! tauri 只在 `unstable` 特性下公开 `Manager::get_window` / `Manager::get_webview`，
+//! 因此**独立**窗口（非视图窗口）与**子**视图解析不到，会返回明确的错误。
+//!
 //! ## 为什么用「队列 + 游标」而不是长连接
 //!
 //! 浏览器自动化工具（Playwright / CDP 生态）普遍用 *networkidle* 判定页面就绪，
@@ -20,65 +45,217 @@
 //! 两次轮询之间存在空闲窗口，networkidle 可以正常达成。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Event, Listener, Wry};
+use tauri::{AppHandle, Event, EventTarget, Listener, Manager, Runtime, WebviewWindow};
 
-/// 单个客户端的事件队列容量。超出时丢弃最旧的。
-const QUEUE_CAPACITY: usize = 1024;
+/// 事件名长度上限（字符数）。与协议契约一致。
+pub(crate) const MAX_EVENT_NAME_LEN: usize = 200;
+
+/// `clientId` 长度上限（字符数）。与协议契约一致。
+pub(crate) const MAX_CLIENT_ID_LEN: usize = 64;
+
+/// 客户端空闲多久后被清扫淘汰（默认）。
+const DEFAULT_CLIENT_TTL: Duration = Duration::from_secs(300);
+
+/// 清扫节流间隔（默认）：清扫最多每 30s 触发一次。
+const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 同时存在的客户端上限（默认）。
+const DEFAULT_MAX_CLIENTS: usize = 64;
+
+/// 单客户端事件队列容量（默认）。溢出时丢最旧的。
+const DEFAULT_QUEUE_CAPACITY: usize = 1024;
+
+/// tauri 在**窗口**创建后广播的事件名。
+///
+/// 桥监听它，好给已经建立的 `Any` 订阅补上新窗口的监听器。
+const WINDOW_CREATED_EVENT: &str = "tauri://window-created";
+
+/// tauri 在**视图（webview）**创建后广播的事件名。
+const WEBVIEW_CREATED_EVENT: &str = "tauri://webview-created";
+
+/// 毫秒级单调时钟。
+///
+/// 抽成 trait 是为了让测试能注入**可控时间**：客户端 TTL 与清扫节流都依赖时钟，
+/// 测试里既不该真的等待，也不该依赖 `#[cfg(test)]` 专用入口。
+pub(crate) trait Clock: Send + Sync {
+    /// 当前时间（毫秒，单调递增）。
+    fn now_millis(&self) -> u64;
+}
+
+/// 生产环境时钟：基于 [`std::time::Instant`]，单调、不受系统时间调整影响。
+struct MonotonicClock {
+    base: Instant,
+}
+
+impl MonotonicClock {
+    fn new() -> Self {
+        Self {
+            base: Instant::now(),
+        }
+    }
+}
+
+impl Clock for MonotonicClock {
+    fn now_millis(&self) -> u64 {
+        self.base.elapsed().as_millis() as u64
+    }
+}
+
+/// 客户端生命周期的可调参数。
+///
+/// 全部做成可注入，测试才能用「短 TTL + 小容量」把淘汰与溢出路径钉死，
+/// 而不必在生产路径上真的等待。
+#[derive(Debug, Clone)]
+pub(crate) struct ClientOptions {
+    /// 客户端空闲（未轮询）多久后被清扫淘汰。
+    pub ttl: Duration,
+    /// 清扫的节流间隔。
+    pub sweep_interval: Duration,
+    /// 同时存在的客户端上限，超出时淘汰最久未轮询的那个。
+    pub max_clients: usize,
+    /// 单客户端事件队列容量，溢出时丢最旧的事件。
+    pub queue_capacity: usize,
+}
+
+impl Default for ClientOptions {
+    fn default() -> Self {
+        Self {
+            ttl: DEFAULT_CLIENT_TTL,
+            sweep_interval: DEFAULT_SWEEP_INTERVAL,
+            max_clients: DEFAULT_MAX_CLIENTS,
+            queue_capacity: DEFAULT_QUEUE_CAPACITY,
+        }
+    }
+}
 
 /// 一条待转发的事件。
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct BridgeEvent {
     /// 队列中的序号（客户端用游标来去重）。
-    pub(crate) seq: u64,
+    pub seq: u64,
     /// 事件名。
-    pub(crate) event: String,
+    pub event: String,
     /// 事件负载（已是 JSON 值，浏览器侧直接拿到对象而非字符串）。
-    pub(crate) payload: serde_json::Value,
+    pub payload: serde_json::Value,
 }
 
-/// 单个客户端的订阅状态。
-struct ClientEvents {
+/// 一次轮询的结果。
+#[derive(Debug, Clone)]
+pub(crate) struct PollOutcome {
+    /// 本次投递的事件（`seq` 均大于请求的游标）。
+    pub events: Vec<BridgeEvent>,
+    /// 客户端当前的游标（已分配的最大序号）。
+    pub cursor: u64,
+    /// 自上次成功轮询以来因队列溢出被丢弃的事件数。
+    pub dropped: u64,
+}
+
+/// 客户端的取数模式：短轮询或 SSE 流。二者互斥。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientMode {
+    /// 短轮询（`GET /events`）。
+    Poll,
+    /// SSE 流（`GET /events/stream`）。
+    Stream,
+}
+
+/// 一条订阅：浏览器侧一次 `listen` 对应一条。
+struct Subscription {
+    /// 事件名。
+    name: String,
+    /// 实际注册的 Rust 监听目标。
+    ///
+    /// `Any` / `AnyLabel` 会展开成多个具体目标（app / window / webview / webviewWindow），
+    /// 因为 Rust 侧的 `Listener` 只能注册到具体目标上。
+    listener_targets: Vec<EventTarget>,
+    /// 是否是 `Any` 订阅。
+    ///
+    /// `Any` 的语义是「全收」：除了订阅当下已有的窗口/视图，还要覆盖**之后**新建的，
+    /// 因此需要在窗口/视图创建时补齐监听器。
+    is_any: bool,
+}
+
+/// 一个 Rust 侧监听器的引用计数。
+struct ListenerRef {
+    /// tauri 侧的监听 id（`app.unlisten` 用）。
+    rust_event_id: u32,
+    /// 引用计数：归零时才真正 `app.unlisten`。
+    refcount: u32,
+}
+
+/// 上一次投递的标记，用来识别「同一次 emit 的重复投递」。
+struct DeliveryMark {
+    /// 事件名。
+    name: String,
+    /// 持有上一次投递的 `Event`——**只为延长 payload 的生命周期**。
+    ///
+    /// tauri 在一次 emit 里给所有监听器派发**同一个** `Arc<str>`；
+    /// 只要还持有它，下一次 emit 的 payload 就不可能复用同一块内存，
+    /// 于是「payload 首地址相同」就等价于「来自同一次 emit」。
+    _event: Event,
+    /// payload 的首地址。
+    payload_ptr: usize,
+    /// payload 长度（额外保险）。
+    payload_len: usize,
+}
+
+/// 单个客户端的状态。
+struct ClientState {
     /// 待投递的事件队列。
     queue: VecDeque<BridgeEvent>,
     /// 已分配的最大序号。
     cursor: u64,
-    /// 事件名 → Rust 侧监听 id。
-    listeners: HashMap<String, u32>,
+    /// 自上次成功轮询以来被丢弃的事件数。
+    dropped_since_poll: u64,
+    /// 最近一次轮询的时间（毫秒）。
+    last_seen_ms: u64,
+    /// 取数模式。
+    mode: Option<ClientMode>,
+    /// 桥内订阅 id → 订阅。
+    subscriptions: HashMap<u32, Subscription>,
+    /// (事件名, Rust 监听目标) → 监听器引用计数。
+    listeners: HashMap<(String, EventTarget), ListenerRef>,
+    /// 上一次投递的标记（去重用）。
+    last_delivery: Option<DeliveryMark>,
 }
 
-/// 事件注册表。
-#[derive(Clone)]
-pub(crate) struct EventRegistry {
-    app: AppHandle<Wry>,
-    clients: Arc<Mutex<HashMap<String, ClientEvents>>>,
-}
-
-impl EventRegistry {
-    /// 创建注册表。
-    pub(crate) fn new(app: AppHandle<Wry>) -> Self {
+impl ClientState {
+    fn new(now_ms: u64) -> Self {
         Self {
-            app,
-            clients: Arc::new(Mutex::new(HashMap::new())),
+            queue: VecDeque::new(),
+            cursor: 0,
+            dropped_since_poll: 0,
+            last_seen_ms: now_ms,
+            mode: None,
+            subscriptions: HashMap::new(),
+            listeners: HashMap::new(),
+            last_delivery: None,
         }
     }
 
-    /// 取出某个客户端自 `since` 之后的事件，并把游标推进到当前末尾。
-    ///
-    /// 返回 `(事件列表, 新游标)`。
-    pub(crate) fn poll(&self, client_id: &str, since: u64) -> (Vec<BridgeEvent>, u64) {
-        let mut clients = self.clients.lock().expect("客户端表锁中毒");
-        let client = clients
-            .entry(client_id.to_string())
-            .or_insert_with(|| ClientEvents {
-                queue: VecDeque::new(),
-                cursor: 0,
-                listeners: HashMap::new(),
-            });
+    /// 把一条事件压入队列，溢出时丢最旧的并累计丢弃数。
+    fn push_event(&mut self, name: String, payload: serde_json::Value, capacity: usize) {
+        self.cursor += 1;
+        let seq = self.cursor;
+        self.queue.push_back(BridgeEvent {
+            seq,
+            event: name,
+            payload,
+        });
+        while self.queue.len() > capacity {
+            self.queue.pop_front();
+            self.dropped_since_poll += 1;
+        }
+    }
 
-        let events: Vec<BridgeEvent> = client
+    /// 取走自 `since` 之后的事件，并把已投递的事件从队列里移除。
+    fn take_events(&mut self, since: u64) -> PollOutcome {
+        let events: Vec<BridgeEvent> = self
             .queue
             .iter()
             .filter(|event| event.seq > since)
@@ -86,80 +263,1287 @@ impl EventRegistry {
             .collect();
 
         // 清理已投递的事件，避免队列无限增长。
-        while let Some(front) = client.queue.front() {
+        while let Some(front) = self.queue.front() {
             if front.seq > since {
                 break;
             }
-            client.queue.pop_front();
+            self.queue.pop_front();
         }
 
-        (events, client.cursor)
+        let dropped = self.dropped_since_poll;
+        self.dropped_since_poll = 0;
+
+        PollOutcome {
+            events,
+            cursor: self.cursor,
+            dropped,
+        }
     }
+}
 
-    /// 为某个客户端注册一个事件监听，返回 `eventId`。
-    ///
-    /// 同一客户端重复监听同一事件名时复用同一个 Rust 监听器，
-    /// 并为每次订阅单独返回一个 `eventId`（浏览器侧用它做精确退订）。
-    ///
-    /// 调用方必须先校验事件名合法性——[`tauri::Listener::listen`] 在非法事件名上会 panic。
-    pub(crate) fn listen(&self, client_id: &str, name: &str) -> u32 {
-        let mut clients = self.clients.lock().expect("客户端表锁中毒");
-        let client = clients
-            .entry(client_id.to_string())
-            .or_insert_with(|| ClientEvents {
-                queue: VecDeque::new(),
-                cursor: 0,
-                listeners: HashMap::new(),
-            });
+/// 注册表内部状态。
+struct RegistryState {
+    /// 客户端 id → 客户端状态。
+    clients: HashMap<String, ClientState>,
+    /// 上次清扫的时间（毫秒），用于节流。
+    last_sweep_ms: u64,
+}
 
-        if let Some(existing) = client.listeners.get(name) {
-            return *existing;
+/// 事件投递用的共享状态。
+///
+/// 单独抽出来是为了让 Rust 监听回调只持有它——回调不需要 `AppHandle`，
+/// 这样「App → 监听回调 → 注册表」的引用环不会出现。
+struct Delivery {
+    state: Mutex<RegistryState>,
+    options: ClientOptions,
+}
+
+impl Delivery {
+    /// 事件到达：入队到对应客户端。
+    ///
+    /// 同一次 emit 可能触发同一客户端的**多个** Rust 监听器
+    /// （`Any` / `AnyLabel` 展开、或同名事件订阅了不同目标），此时只入队一次，
+    /// 否则浏览器侧会收到重复事件。
+    fn deliver(&self, client_id: &str, name: &str, event: Event) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(client) = state.clients.get_mut(client_id) else {
+            // 客户端已被淘汰：它的 Rust 监听器可能还没来得及移除，事件直接丢弃。
+            return;
+        };
+
+        let payload_ptr = event.payload().as_ptr() as usize;
+        let payload_len = event.payload().len();
+        if let Some(mark) = &client.last_delivery {
+            if mark.name == name
+                && mark.payload_ptr == payload_ptr
+                && mark.payload_len == payload_len
+            {
+                // 同一次 emit 的重复投递。
+                return;
+            }
         }
 
-        let event_name = name.to_string();
-        let clients_for_listener = Arc::clone(&self.clients);
-        let owner = client_id.to_string();
-        let event_id = self.app.listen(name, move |event: Event| {
-            let payload = serde_json::from_str::<serde_json::Value>(event.payload())
-                .unwrap_or(serde_json::Value::Null);
-            let mut clients = clients_for_listener.lock().expect("客户端表锁中毒");
-            let Some(client) = clients.get_mut(&owner) else {
-                return;
-            };
-            client.cursor += 1;
-            let seq = client.cursor;
-            client.queue.push_back(BridgeEvent {
-                seq,
-                event: event_name.clone(),
-                payload,
-            });
-            while client.queue.len() > QUEUE_CAPACITY {
-                client.queue.pop_front();
-            }
+        // 先记下标记再入队：持有 `Event` 才能保证 payload 的内存不被回收，
+        // 从而让「首地址相同」可靠地等价于「同一次 emit」。
+        client.last_delivery = Some(DeliveryMark {
+            name: name.to_string(),
+            _event: event.clone(),
+            payload_ptr,
+            payload_len,
         });
 
-        client.listeners.insert(name.to_string(), event_id);
-        event_id
+        let payload = serde_json::from_str::<serde_json::Value>(event.payload())
+            .unwrap_or(serde_json::Value::Null);
+        client.push_event(name.to_string(), payload, self.options.queue_capacity);
+    }
+}
+
+/// 事件注册表。
+///
+/// 泛型化到 `R: Runtime` 是为了能用 `tauri::test` 的 `MockRuntime` 在单元测试里
+/// 真实地 `emit` / `emit_to`，验证事件目标语义与官方一致。
+pub(crate) struct EventRegistry<R: Runtime> {
+    /// 应用句柄。
+    ///
+    /// 放在 `Arc` 里是为了让「窗口/视图创建」监听回调只持有一个 `Weak`：
+    /// 否则会形成「App → 监听器 → 回调 → AppHandle」的强引用环。
+    app: Arc<AppHandle<R>>,
+    clock: Arc<dyn Clock>,
+    delivery: Arc<Delivery>,
+    next_subscription_id: Arc<AtomicU32>,
+}
+
+impl<R: Runtime> Clone for EventRegistry<R> {
+    fn clone(&self) -> Self {
+        Self {
+            app: Arc::clone(&self.app),
+            clock: Arc::clone(&self.clock),
+            delivery: Arc::clone(&self.delivery),
+            next_subscription_id: Arc::clone(&self.next_subscription_id),
+        }
+    }
+}
+
+impl<R: Runtime> EventRegistry<R> {
+    /// 创建注册表（默认参数）。
+    pub(crate) fn new(app: AppHandle<R>) -> Self {
+        Self::with_options(app, ClientOptions::default())
     }
 
-    /// 取消某个客户端的监听。
-    pub(crate) fn unlisten(&self, client_id: &str, event_id: u32) {
-        let mut clients = self.clients.lock().expect("客户端表锁中毒");
-        let Some(client) = clients.get_mut(client_id) else {
+    /// 创建注册表并指定客户端生命周期参数。
+    pub(crate) fn with_options(app: AppHandle<R>, options: ClientOptions) -> Self {
+        Self::with_clock(app, options, Arc::new(MonotonicClock::new()))
+    }
+
+    /// 创建注册表并指定参数与时钟（测试用）。
+    pub(crate) fn with_clock(
+        app: AppHandle<R>,
+        options: ClientOptions,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        let delivery = Arc::new(Delivery {
+            state: Mutex::new(RegistryState {
+                clients: HashMap::new(),
+                last_sweep_ms: 0,
+            }),
+            options,
+        });
+        let registry = Self {
+            app: Arc::new(app),
+            clock,
+            delivery,
+            // 订阅 id 从 1 开始单调递增。
+            next_subscription_id: Arc::new(AtomicU32::new(1)),
+        };
+        registry.install_lifecycle_listeners();
+        registry
+    }
+
+    /// 校验 `clientId`。
+    ///
+    /// 规则与协议契约一致：`^[A-Za-z0-9_.-]{1,64}$`。
+    pub(crate) fn validate_client_id(id: &str) -> Result<(), String> {
+        if id.is_empty() {
+            return Err("clientId 不能为空".to_string());
+        }
+        if id.chars().count() > MAX_CLIENT_ID_LEN {
+            return Err(format!(
+                "clientId 过长（上限 {MAX_CLIENT_ID_LEN} 个字符）: {id}"
+            ));
+        }
+        if !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            return Err(format!("非法 clientId: {id}"));
+        }
+        Ok(())
+    }
+
+    /// 校验事件名。
+    ///
+    /// 规则与 tauri 的 `is_event_name_valid` 对齐（允许 Unicode 字母数字），
+    /// 另外加上「非空」与「长度上限」两条协议约束。
+    pub(crate) fn validate_event_name(name: &str) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("事件名不能为空".to_string());
+        }
+        if name.chars().count() > MAX_EVENT_NAME_LEN {
+            return Err(format!(
+                "事件名过长（上限 {MAX_EVENT_NAME_LEN} 个字符）: {name}"
+            ));
+        }
+        if !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '/' | ':' | '_'))
+        {
+            return Err(format!("非法事件名: {name}"));
+        }
+        Ok(())
+    }
+
+    /// 订阅一个事件，返回桥内订阅 id。
+    ///
+    /// 同一客户端对同一事件名重复订阅会拿到**不同**的订阅 id，
+    /// 浏览器侧据此做精确退订；底层 Rust 监听器按 `(事件名, 目标)` 引用计数，
+    /// 归零才 `app.unlisten`。
+    pub(crate) fn listen(
+        &self,
+        client_id: &str,
+        name: &str,
+        target: EventTarget,
+    ) -> Result<u32, String> {
+        Self::validate_client_id(client_id)?;
+        Self::validate_event_name(name)?;
+
+        // 目标不存在时直接失败：否则事件会永远收不到，还占着客户端配额。
+        let listener_targets = Self::resolve_listener_targets(&self.app, &target)?;
+        let is_any = matches!(target, EventTarget::Any);
+
+        let mut state = self.lock();
+        self.maybe_sweep(&mut state);
+
+        let now = self.now_ms();
+        let client = self.ensure_client(&mut state, client_id, now);
+
+        // 先把监听器注册好，再改引用计数：注册失败时只需撤销本次新建的监听器。
+        let mut registered: Vec<((String, EventTarget), u32)> =
+            Vec::with_capacity(listener_targets.len());
+        for listener_target in &listener_targets {
+            let key = (name.to_string(), listener_target.clone());
+            let rust_event_id = match client.listeners.get(&key) {
+                Some(entry) => entry.rust_event_id,
+                None => match Self::register_listener(
+                    &self.app,
+                    &self.delivery,
+                    name,
+                    listener_target,
+                    client_id,
+                ) {
+                    Ok(rust_event_id) => rust_event_id,
+                    Err(error) => {
+                        // 撤销本次已注册的监听器，避免泄漏。
+                        for (_, rust_event_id) in &registered {
+                            self.app.unlisten(*rust_event_id);
+                        }
+                        return Err(error);
+                    }
+                },
+            };
+            registered.push((key, rust_event_id));
+        }
+
+        for (key, rust_event_id) in &registered {
+            match client.listeners.get_mut(key) {
+                Some(entry) => entry.refcount += 1,
+                None => {
+                    client.listeners.insert(
+                        key.clone(),
+                        ListenerRef {
+                            rust_event_id: *rust_event_id,
+                            refcount: 1,
+                        },
+                    );
+                }
+            }
+        }
+
+        let subscription_id = self.next_subscription_id.fetch_add(1, Ordering::Relaxed);
+        client.subscriptions.insert(
+            subscription_id,
+            Subscription {
+                name: name.to_string(),
+                listener_targets: registered
+                    .iter()
+                    .map(|((_, target), _)| target.clone())
+                    .collect(),
+                is_any,
+            },
+        );
+
+        Ok(subscription_id)
+    }
+
+    /// 取消一个订阅（未知 id 幂等忽略）。
+    pub(crate) fn unlisten(&self, client_id: &str, subscription_id: u32) {
+        let mut state = self.lock();
+        let Some(client) = state.clients.get_mut(client_id) else {
+            return;
+        };
+        let Some(subscription) = client.subscriptions.remove(&subscription_id) else {
             return;
         };
 
-        let target = client
-            .listeners
+        let mut removed = Vec::new();
+        for listener_target in &subscription.listener_targets {
+            let key = (subscription.name.clone(), listener_target.clone());
+            let Some(entry) = client.listeners.get_mut(&key) else {
+                continue;
+            };
+            entry.refcount = entry.refcount.saturating_sub(1);
+            if entry.refcount == 0 {
+                removed.push((key, entry.rust_event_id));
+            }
+        }
+
+        for (key, rust_event_id) in removed {
+            client.listeners.remove(&key);
+            self.app.unlisten(rust_event_id);
+        }
+    }
+
+    /// 取走某客户端自 `since` 之后的事件。
+    ///
+    /// 客户端正处于 SSE 流模式时返回错误（协议契约：互斥，HTTP 侧映射为 409）。
+    pub(crate) fn poll(&self, client_id: &str, since: u64) -> Result<PollOutcome, String> {
+        Self::validate_client_id(client_id)?;
+
+        let mut state = self.lock();
+        self.maybe_sweep(&mut state);
+
+        let now = self.now_ms();
+        let client = self.ensure_client(&mut state, client_id, now);
+        if client.mode == Some(ClientMode::Stream) {
+            return Err("client is streaming".to_string());
+        }
+        client.mode = Some(ClientMode::Poll);
+        client.last_seen_ms = now;
+
+        Ok(client.take_events(since))
+    }
+
+    /// 取走某客户端自 `since` 之后的事件（流模式专用）。
+    ///
+    /// 与 [`Self::poll`] 的区别是不做 poll/stream 互斥检查——SSE 通道自己就是流模式。
+    pub(crate) fn drain(&self, client_id: &str, since: u64) -> PollOutcome {
+        let mut state = self.lock();
+        let now = self.now_ms();
+        let client = self.ensure_client(&mut state, client_id, now);
+        client.last_seen_ms = now;
+        client.take_events(since)
+    }
+
+    /// 认领 SSE 流。客户端已处于轮询模式时返回错误。
+    pub(crate) fn claim_stream(&self, client_id: &str) -> Result<(), String> {
+        Self::validate_client_id(client_id)?;
+
+        let mut state = self.lock();
+        self.maybe_sweep(&mut state);
+
+        let now = self.now_ms();
+        let client = self.ensure_client(&mut state, client_id, now);
+        if client.mode == Some(ClientMode::Poll) {
+            return Err("client is polling".to_string());
+        }
+        client.mode = Some(ClientMode::Stream);
+        client.last_seen_ms = now;
+        Ok(())
+    }
+
+    /// 释放 SSE 流。
+    pub(crate) fn release_stream(&self, client_id: &str) {
+        let mut state = self.lock();
+        let Some(client) = state.clients.get_mut(client_id) else {
+            return;
+        };
+        if client.mode == Some(ClientMode::Stream) {
+            client.mode = None;
+        }
+    }
+
+    /// 写入一条合成事件（供 Channel 桥接使用）。
+    #[allow(dead_code)]
+    pub(crate) fn enqueue(&self, client_id: &str, event: &str, payload: serde_json::Value) {
+        let mut state = self.lock();
+        let now = self.now_ms();
+        let capacity = self.delivery.options.queue_capacity;
+        let client = self.ensure_client(&mut state, client_id, now);
+        client.push_event(event.to_string(), payload, capacity);
+    }
+
+    /// 立即清扫一次（不理会节流间隔）。
+    ///
+    /// 供服务端定时清扫与单元测试使用。
+    #[allow(dead_code)]
+    pub(crate) fn sweep(&self) {
+        let mut state = self.lock();
+        let now = self.now_ms();
+        let victims = self.collect_stale(&state, now);
+        self.evict(&mut state, &victims);
+    }
+
+    // ---- 内部实现 ----
+
+    fn lock(&self) -> MutexGuard<'_, RegistryState> {
+        self.delivery
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.now_millis()
+    }
+
+    /// 取得（或创建）客户端状态，并维护客户端数量上限。
+    fn ensure_client<'a>(
+        &self,
+        state: &'a mut RegistryState,
+        client_id: &str,
+        now_ms: u64,
+    ) -> &'a mut ClientState {
+        if !state.clients.contains_key(client_id) {
+            // 超出上限时先淘汰最久未轮询的客户端。
+            let victims = self.collect_least_recent(state);
+            self.evict(state, &victims);
+            state
+                .clients
+                .insert(client_id.to_string(), ClientState::new(now_ms));
+        }
+        state.clients.get_mut(client_id).expect("客户端已插入")
+    }
+
+    /// 找出最久未轮询的客户端（数量超限时淘汰它）。
+    fn collect_least_recent(&self, state: &RegistryState) -> Vec<String> {
+        if state.clients.len() < self.delivery.options.max_clients {
+            return Vec::new();
+        }
+        let mut victims: Vec<(&String, u64)> = state
+            .clients
             .iter()
-            .find(|(_, id)| **id == event_id)
-            .map(|(name, _)| name.clone());
+            .map(|(id, client)| (id, client.last_seen_ms))
+            .collect();
+        // 时间相同时按 id 排序，保证淘汰对象是确定的。
+        victims.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(right.0)));
+        victims
+            .into_iter()
+            .take(1)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
 
-        let Some(name) = target else {
+    /// 找出空闲超时（未轮询）的客户端。
+    fn collect_stale(&self, state: &RegistryState, now_ms: u64) -> Vec<String> {
+        let ttl_ms = self.delivery.options.ttl.as_millis() as u64;
+        state
+            .clients
+            .iter()
+            .filter(|(_, client)| now_ms.saturating_sub(client.last_seen_ms) > ttl_ms)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// 淘汰客户端，并取消它的全部 Rust 监听器。
+    fn evict(&self, state: &mut RegistryState, victims: &[String]) {
+        for id in victims {
+            let Some(client) = state.clients.remove(id) else {
+                continue;
+            };
+            for (_, entry) in client.listeners {
+                self.app.unlisten(entry.rust_event_id);
+            }
+        }
+    }
+
+    /// 按节流间隔触发清扫。
+    fn maybe_sweep(&self, state: &mut RegistryState) {
+        let now = self.now_ms();
+        let interval_ms = self.delivery.options.sweep_interval.as_millis() as u64;
+        if now.saturating_sub(state.last_sweep_ms) < interval_ms {
             return;
+        }
+        state.last_sweep_ms = now;
+        let victims = self.collect_stale(state, now);
+        self.evict(state, &victims);
+    }
+
+    /// 注册 tauri 的「窗口/视图创建」广播监听（各注册一次）。
+    ///
+    /// 收到后重新扫描 `webview_windows()`，为所有 `Any` 订阅补齐缺失标签的监听器——
+    /// 否则订阅之后新建的窗口/视图上的事件会漏掉。
+    ///
+    /// 回调只持有一个 `Weak<AppHandle>`，因此不会形成
+    /// 「App → 监听器 → 回调 → AppHandle」的强引用环。
+    fn install_lifecycle_listeners(&self) {
+        for event_name in [WINDOW_CREATED_EVENT, WEBVIEW_CREATED_EVENT] {
+            let weak_app: Weak<AppHandle<R>> = Arc::downgrade(&self.app);
+            let delivery = Arc::clone(&self.delivery);
+            let handler = move |_event: Event| {
+                if let Some(app) = weak_app.upgrade() {
+                    Self::top_up_any_targets(&app, &delivery);
+                }
+            };
+            self.app.listen(event_name, handler);
+        }
+    }
+
+    /// 手动触发一次「窗口/视图创建」补齐。
+    ///
+    /// 生产路径由 tauri 的创建事件驱动（见 [`Self::install_lifecycle_listeners`]）；
+    /// 这个入口供单元测试直接验证补齐逻辑。
+    #[allow(dead_code)]
+    pub(crate) fn top_up_any_targets_now(&self) {
+        Self::top_up_any_targets(&self.app, &self.delivery);
+    }
+
+    /// 把订阅目标解析成实际要注册的 Rust 监听目标。
+    ///
+    /// ## 解析规则
+    ///
+    /// | 订阅目标 | 解析方式 |
+    /// | --- | --- |
+    /// | `Any` | `App` + 每个视图窗口的 `Window`/`Webview`/`WebviewWindow`（订阅之后新建的再补齐） |
+    /// | `App` | `App` |
+    /// | `Window{label}` | 在 `webview_windows()` 中找**承载窗口 label** 等于 `label` 的条目 |
+    /// | `Webview{label}` | `get_webview_window(label)`（该接口按**视图 label** 索引） |
+    /// | `WebviewWindow{label}` | `get_webview_window(label)` |
+    /// | `AnyLabel{label}` | 匹配该标签的条目，其所有可用目标全注册 |
+    ///
+    /// 用到的都是**稳定** API：`Manager::get_webview_window` 与 `Manager::webview_windows`。
+    /// `Manager::get_window` / `Manager::get_webview` / `Manager::windows` / `Manager::webviews`
+    /// 都只在 `unstable` 特性下公开，因此**独立**窗口（非视图窗口）与**子**视图
+    /// 解析不到，会返回明确的错误。
+    fn resolve_listener_targets(
+        app: &AppHandle<R>,
+        target: &EventTarget,
+    ) -> Result<Vec<EventTarget>, String> {
+        match target {
+            // Rust 侧的 `Listener` 只能注册到 `App` 或具体窗口/视图上，
+            // 没有「任意目标」的公开入口；`Any` 展开成全部具体目标。
+            EventTarget::Any => Ok(Self::desired_any_targets(app)),
+            EventTarget::App => Ok(vec![EventTarget::App]),
+            EventTarget::Window { label } => Self::find_by_window_label(app, label)
+                .map(|_| {
+                    vec![EventTarget::Window {
+                        label: label.clone(),
+                    }]
+                })
+                .ok_or_else(|| target_not_found("Window", label)),
+            EventTarget::Webview { label } => app
+                .get_webview_window(label)
+                .map(|_| {
+                    vec![EventTarget::Webview {
+                        label: label.clone(),
+                    }]
+                })
+                .ok_or_else(|| target_not_found("Webview", label)),
+            EventTarget::WebviewWindow { label } => app
+                .get_webview_window(label)
+                .map(|_| {
+                    vec![EventTarget::WebviewWindow {
+                        label: label.clone(),
+                    }]
+                })
+                .ok_or_else(|| target_not_found("WebviewWindow", label)),
+            // `AnyLabel` 要匹配该标签下的窗口/视图/视图窗口三种目标，
+            // Rust 侧只能分别注册——投递时会去重，不会重复入队。
+            EventTarget::AnyLabel { label } => {
+                let mut targets = Vec::new();
+                for (webview_window_label, entry) in app.webview_windows() {
+                    let window_label = entry.as_ref().window().label().to_string();
+                    let webview_label = entry.as_ref().label().to_string();
+                    if window_label == *label {
+                        targets.push(EventTarget::Window {
+                            label: window_label.clone(),
+                        });
+                    }
+                    if webview_label == *label {
+                        targets.push(EventTarget::Webview {
+                            label: webview_label.clone(),
+                        });
+                    }
+                    if webview_window_label == *label {
+                        targets.push(EventTarget::WebviewWindow {
+                            label: webview_window_label.clone(),
+                        });
+                    }
+                }
+                if targets.is_empty() {
+                    return Err(target_not_found("AnyLabel", label));
+                }
+                Ok(targets)
+            }
+            _ => Err("未知的事件目标".to_string()),
+        }
+    }
+
+    /// `Any` 订阅应该覆盖的全部 Rust 监听目标。
+    ///
+    /// `App` 覆盖全局 `emit` 与 `emit_to(App, ...)`；
+    /// 每个视图窗口再贡献 `Window` / `Webview` / `WebviewWindow` 三个目标，
+    /// 以覆盖 `emit_to(Window|Webview|WebviewWindow|AnyLabel, ...)`。
+    fn desired_any_targets(app: &AppHandle<R>) -> Vec<EventTarget> {
+        let mut targets = vec![EventTarget::App];
+        for (webview_window_label, entry) in app.webview_windows() {
+            targets.push(EventTarget::Window {
+                label: entry.as_ref().window().label().to_string(),
+            });
+            targets.push(EventTarget::Webview {
+                label: entry.as_ref().label().to_string(),
+            });
+            targets.push(EventTarget::WebviewWindow {
+                label: webview_window_label,
+            });
+        }
+        targets
+    }
+
+    /// 在 `webview_windows()` 中找到**承载窗口 label** 等于 `label` 的条目。
+    fn find_by_window_label(app: &AppHandle<R>, label: &str) -> Option<WebviewWindow<R>> {
+        app.webview_windows().into_values().find(|entry| {
+            let window = entry.as_ref().window();
+            window.label() == label
+        })
+    }
+
+    /// 为所有 `Any` 订阅补齐缺失标签的监听器。
+    ///
+    /// 已存在的不重复注册；引用计数按订阅数累加，退订时仍能正确释放。
+    fn top_up_any_targets(app: &AppHandle<R>, delivery: &Arc<Delivery>) {
+        let desired = Self::desired_any_targets(app);
+
+        let mut state = delivery
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let client_ids: Vec<String> = state.clients.keys().cloned().collect();
+        for client_id in client_ids {
+            let Some(client) = state.clients.get_mut(&client_id) else {
+                continue;
+            };
+            let subscription_ids: Vec<u32> = client.subscriptions.keys().copied().collect();
+            for subscription_id in subscription_ids {
+                let (name, covered) = {
+                    let Some(subscription) = client.subscriptions.get(&subscription_id) else {
+                        continue;
+                    };
+                    if !subscription.is_any {
+                        continue;
+                    }
+                    (
+                        subscription.name.clone(),
+                        subscription.listener_targets.clone(),
+                    )
+                };
+
+                let missing: Vec<EventTarget> = desired
+                    .iter()
+                    .filter(|target| !covered.contains(target))
+                    .cloned()
+                    .collect();
+
+                for target in missing {
+                    let key = (name.clone(), target.clone());
+                    let rust_event_id = match client.listeners.get(&key) {
+                        Some(entry) => entry.rust_event_id,
+                        None => {
+                            match Self::register_listener(app, delivery, &name, &target, &client_id)
+                            {
+                                Ok(rust_event_id) => rust_event_id,
+                                // 目标在这两次扫描之间没了：跳过，下一轮再补。
+                                Err(_) => continue,
+                            }
+                        }
+                    };
+                    match client.listeners.get_mut(&key) {
+                        Some(entry) => entry.refcount = entry.refcount.saturating_add(1),
+                        None => {
+                            client.listeners.insert(
+                                key,
+                                ListenerRef {
+                                    rust_event_id,
+                                    refcount: 1,
+                                },
+                            );
+                        }
+                    }
+                    if let Some(subscription) = client.subscriptions.get_mut(&subscription_id) {
+                        subscription.listener_targets.push(target);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 在 Rust 侧注册监听器，返回 tauri 的监听 id。
+    fn register_listener(
+        app: &AppHandle<R>,
+        delivery: &Arc<Delivery>,
+        name: &str,
+        target: &EventTarget,
+        client_id: &str,
+    ) -> Result<u32, String> {
+        let delivery = Arc::clone(delivery);
+        let owner = client_id.to_string();
+        let event_name = name.to_string();
+        let handler = move |event: Event| {
+            delivery.deliver(&owner, &event_name, event);
         };
-        client.listeners.remove(&name);
-        drop(clients);
-        self.app.unlisten(event_id);
+
+        match target {
+            EventTarget::App => Ok(app.listen(name, handler)),
+            EventTarget::Window { label } => {
+                let entry = Self::find_by_window_label(app, label)
+                    .ok_or_else(|| target_not_found("Window", label))?;
+                // `WebviewWindow` 持有的 `Window` 就是承载该视图的原生窗口。
+                Ok(entry.as_ref().window().listen(name, handler))
+            }
+            EventTarget::Webview { label } => {
+                let entry = app
+                    .get_webview_window(label)
+                    .ok_or_else(|| target_not_found("Webview", label))?;
+                Ok(entry.as_ref().clone().listen(name, handler))
+            }
+            EventTarget::WebviewWindow { label } => {
+                let entry = app
+                    .get_webview_window(label)
+                    .ok_or_else(|| target_not_found("WebviewWindow", label))?;
+                Ok(entry.listen(name, handler))
+            }
+            _ => Err("未知的事件目标".to_string()),
+        }
+    }
+}
+
+/// 目标解析失败时的统一错误文案。
+fn target_not_found(kind: &str, label: &str) -> String {
+    format!("target not found: {kind}:{label}（独立窗口或子 webview 需要 tauri unstable 特性）")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClientOptions, Clock, EventRegistry};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+    use tauri::{App, Emitter, EventTarget, WebviewWindowBuilder};
+
+    /// 构造一个带 `main` 窗口（webview window）的 mock 应用。
+    fn mock_app() -> App<MockRuntime> {
+        let app = mock_builder()
+            .build(mock_context(noop_assets()))
+            .expect("构建 mock 应用");
+        WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("创建 main 窗口");
+        app
+    }
+
+    /// 可手动推进的时钟：测试里用它控制时间流逝，避免真的等待。
+    struct ManualClock {
+        now: AtomicU64,
+    }
+
+    impl ManualClock {
+        fn new() -> Self {
+            Self {
+                now: AtomicU64::new(0),
+            }
+        }
+
+        fn advance(&self, millis: u64) {
+            self.now.fetch_add(millis, Ordering::Relaxed);
+        }
+    }
+
+    impl Clock for ManualClock {
+        fn now_millis(&self) -> u64 {
+            self.now.load(Ordering::Relaxed)
+        }
+    }
+
+    #[test]
+    fn same_event_two_subscriptions_get_distinct_ids_and_both_receive() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        let first = registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("第一次订阅");
+        let second = registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("第二次订阅");
+
+        // 同一个事件名重复订阅必须拿到不同的桥内订阅 id。
+        assert_ne!(first, second);
+
+        app.emit("tick", serde_json::json!({ "n": 1 }))
+            .expect("触发事件");
+
+        // 一次 emit 只入队一次：浏览器侧按事件名分发，两个回调都会收到这一条。
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].event, "tick");
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+    }
+
+    #[test]
+    fn unlisten_one_subscription_keeps_the_other_alive() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        let first = registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("第一次订阅");
+        let second = registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("第二次订阅");
+
+        registry.unlisten("client-a", first);
+
+        app.emit("tick", serde_json::json!({ "n": 1 }))
+            .expect("触发事件");
+
+        // 引用计数仍为 1 → Rust 监听器未被移除 → 另一个订阅依然能收到事件。
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+
+        registry.unlisten("client-a", second);
+    }
+
+    #[test]
+    fn refcount_reaches_zero_then_rust_listener_removed() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        let first = registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("第一次订阅");
+        let second = registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("第二次订阅");
+
+        registry.unlisten("client-a", first);
+        registry.unlisten("client-a", second);
+
+        app.emit("tick", serde_json::json!({ "n": 1 }))
+            .expect("触发事件");
+
+        // 引用计数归零 → 已 `app.unlisten` → 事件不再入队。
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert!(outcome.events.is_empty());
+
+        let state = registry.delivery.state.lock().expect("锁");
+        let client = state.clients.get("client-a").expect("客户端仍在");
+        assert!(client.listeners.is_empty());
+    }
+
+    #[test]
+    fn global_emit_reaches_any_target_subscription() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+
+        app.emit("tick", serde_json::json!({ "n": 1 }))
+            .expect("触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+    }
+
+    #[test]
+    fn window_target_resolves_via_hosting_window() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen(
+                "client-a",
+                "tick",
+                EventTarget::Window {
+                    label: "main".to_string(),
+                },
+            )
+            .expect("订阅");
+
+        app.emit_to(
+            EventTarget::window("main"),
+            "tick",
+            serde_json::json!({ "n": 1 }),
+        )
+        .expect("定向触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+    }
+
+    #[test]
+    fn webview_target_resolves_via_webview_window() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen(
+                "client-a",
+                "tick",
+                EventTarget::Webview {
+                    label: "main".to_string(),
+                },
+            )
+            .expect("订阅");
+
+        app.emit_to(
+            EventTarget::webview("main"),
+            "tick",
+            serde_json::json!({ "n": 1 }),
+        )
+        .expect("定向触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+    }
+
+    #[test]
+    fn unresolvable_target_returns_error() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        let error = registry
+            .listen(
+                "client-a",
+                "tick",
+                EventTarget::Window {
+                    label: "不存在".to_string(),
+                },
+            )
+            .expect_err("解析不到的目标应当失败");
+        assert_eq!(
+            error,
+            "target not found: Window:不存在（独立窗口或子 webview 需要 tauri unstable 特性）"
+        );
+
+        let error = registry
+            .listen(
+                "client-a",
+                "tick",
+                EventTarget::Webview {
+                    label: "不存在".to_string(),
+                },
+            )
+            .expect_err("解析不到的目标应当失败");
+        assert_eq!(
+            error,
+            "target not found: Webview:不存在（独立窗口或子 webview 需要 tauri unstable 特性）"
+        );
+
+        let error = registry
+            .listen(
+                "client-a",
+                "tick",
+                EventTarget::WebviewWindow {
+                    label: "不存在".to_string(),
+                },
+            )
+            .expect_err("解析不到的目标应当失败");
+        assert_eq!(
+            error,
+            "target not found: WebviewWindow:不存在（独立窗口或子 webview 需要 tauri unstable 特性）"
+        );
+
+        let error = registry
+            .listen(
+                "client-a",
+                "tick",
+                EventTarget::AnyLabel {
+                    label: "不存在".to_string(),
+                },
+            )
+            .expect_err("解析不到的目标应当失败");
+        assert_eq!(
+            error,
+            "target not found: AnyLabel:不存在（独立窗口或子 webview 需要 tauri unstable 特性）"
+        );
+    }
+
+    #[test]
+    fn any_target_receives_emit_to_window() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+
+        // 官方语义：`Any` 监听器是全收的，定向到窗口的事件也要能收到。
+        app.emit_to(
+            EventTarget::window("main"),
+            "tick",
+            serde_json::json!({ "n": 1 }),
+        )
+        .expect("定向触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+    }
+
+    #[test]
+    fn any_target_receives_emit_to_webview_window() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+
+        app.emit_to(
+            EventTarget::webview_window("main"),
+            "tick",
+            serde_json::json!({ "n": 1 }),
+        )
+        .expect("定向触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+    }
+
+    #[test]
+    fn any_target_covers_window_created_after_subscribe() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+
+        // 订阅**之后**才创建的窗口/视图。
+        WebviewWindowBuilder::new(&app, "second", Default::default())
+            .build()
+            .expect("创建第二个窗口");
+
+        // MockRuntime 下 `tauri://window-created` / `tauri://webview-created` 会**同步**触发，
+        // 注册表已经自动为新窗口补齐了监听器。
+        app.emit_to(
+            EventTarget::webview_window("second"),
+            "tick",
+            serde_json::json!({ "n": 1 }),
+        )
+        .expect("定向触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+
+        // 手动再补齐一次：已存在的监听器不得重复注册，否则会重复入队。
+        registry.top_up_any_targets_now();
+
+        app.emit_to(
+            EventTarget::webview_window("second"),
+            "tick",
+            serde_json::json!({ "n": 2 }),
+        )
+        .expect("定向触发事件");
+
+        let outcome = registry.poll("client-a", outcome.cursor).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 2 }));
+    }
+
+    #[test]
+    fn emit_to_webview_window_reaches_webview_window_target() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen(
+                "client-a",
+                "tick",
+                EventTarget::WebviewWindow {
+                    label: "main".to_string(),
+                },
+            )
+            .expect("订阅");
+
+        app.emit_to(
+            EventTarget::webview_window("main"),
+            "tick",
+            serde_json::json!({ "n": 1 }),
+        )
+        .expect("定向触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+    }
+
+    #[test]
+    fn any_label_target_receives_label_scoped_emits() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen(
+                "client-a",
+                "tick",
+                EventTarget::AnyLabel {
+                    label: "main".to_string(),
+                },
+            )
+            .expect("订阅");
+
+        app.emit_to(
+            EventTarget::window("main"),
+            "tick",
+            serde_json::json!({ "n": 1 }),
+        )
+        .expect("定向触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+
+        // `AnyLabel` 会展开成多个 Rust 监听器，全局 emit 仍然只入队一次。
+        app.emit("tick", serde_json::json!({ "n": 2 }))
+            .expect("触发事件");
+
+        let outcome = registry.poll("client-a", outcome.cursor).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 2 }));
+    }
+
+    #[test]
+    fn queue_overflow_reports_dropped_count() {
+        let app = mock_app();
+        let registry = EventRegistry::with_options(
+            app.handle().clone(),
+            ClientOptions {
+                queue_capacity: 2,
+                ..ClientOptions::default()
+            },
+        );
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+
+        for index in 0..3 {
+            app.emit("tick", serde_json::json!({ "n": index }))
+                .expect("触发事件");
+        }
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        // 队列容量 2 → 丢最旧的一条。
+        assert_eq!(outcome.events.len(), 2);
+        assert_eq!(outcome.dropped, 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+    }
+
+    #[test]
+    fn poll_advances_cursor_and_drops_delivered_events() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+
+        app.emit("tick", serde_json::json!({ "n": 1 }))
+            .expect("触发事件");
+        app.emit("tick", serde_json::json!({ "n": 2 }))
+            .expect("触发事件");
+
+        let first = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(first.events.len(), 2);
+        assert_eq!(first.cursor, 2);
+        assert_eq!(first.events[0].seq, 1);
+        assert_eq!(first.events[1].seq, 2);
+
+        // 已投递的事件被丢弃，不会重复投递。
+        let second = registry.poll("client-a", first.cursor).expect("轮询");
+        assert!(second.events.is_empty());
+        assert_eq!(second.cursor, 2);
+    }
+
+    #[test]
+    fn invalid_client_id_is_rejected() {
+        assert!(EventRegistry::<MockRuntime>::validate_client_id("").is_err());
+        assert!(EventRegistry::<MockRuntime>::validate_client_id(&"a".repeat(65)).is_err());
+        assert!(EventRegistry::<MockRuntime>::validate_client_id("has space").is_err());
+        assert!(EventRegistry::<MockRuntime>::validate_client_id("has/slash").is_err());
+        assert!(EventRegistry::<MockRuntime>::validate_client_id("has\\slash").is_err());
+
+        assert!(EventRegistry::<MockRuntime>::validate_client_id("client-x").is_ok());
+        assert!(EventRegistry::<MockRuntime>::validate_client_id("client_x.y-z").is_ok());
+        assert!(EventRegistry::<MockRuntime>::validate_client_id(&"a".repeat(64)).is_ok());
+    }
+
+    #[test]
+    fn event_name_allows_unicode_and_rejects_overlong() {
+        // 与 tauri 的 `is_event_name_valid` 对齐：允许 Unicode 字母数字。
+        assert!(EventRegistry::<MockRuntime>::validate_event_name("中文").is_ok());
+        assert!(EventRegistry::<MockRuntime>::validate_event_name("ns:event/path").is_ok());
+
+        assert!(EventRegistry::<MockRuntime>::validate_event_name("").is_err());
+        assert!(EventRegistry::<MockRuntime>::validate_event_name("bad name").is_err());
+        assert!(EventRegistry::<MockRuntime>::validate_event_name("bad;name").is_err());
+        assert!(EventRegistry::<MockRuntime>::validate_event_name(&"a".repeat(201)).is_err());
+
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+        assert!(registry
+            .listen("client-a", &"a".repeat(201), EventTarget::Any)
+            .is_err());
+    }
+
+    #[test]
+    fn stream_and_poll_are_mutually_exclusive() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry.claim_stream("client-a").expect("认领流");
+        assert!(registry.poll("client-a", 0).is_err());
+
+        registry.release_stream("client-a");
+        registry.poll("client-a", 0).expect("释放后可以轮询");
+
+        // 反向：已经轮询过的客户端不能再被流认领。
+        assert!(registry.claim_stream("client-a").is_err());
+    }
+
+    #[test]
+    fn client_cap_evicts_least_recently_polled_and_unlistens() {
+        let app = mock_app();
+        let clock = Arc::new(ManualClock::new());
+        let registry = EventRegistry::with_clock(
+            app.handle().clone(),
+            ClientOptions {
+                max_clients: 2,
+                ..ClientOptions::default()
+            },
+            clock.clone(),
+        );
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅 a");
+        registry.poll("client-a", 0).expect("轮询 a");
+
+        clock.advance(100);
+        registry
+            .listen("client-b", "tick", EventTarget::Any)
+            .expect("订阅 b");
+        registry.poll("client-b", 0).expect("轮询 b");
+
+        clock.advance(100);
+        // 第三个客户端挤进来 → 淘汰最久未轮询的 client-a。
+        registry
+            .listen("client-c", "tick", EventTarget::Any)
+            .expect("订阅 c");
+
+        let state = registry.delivery.state.lock().expect("锁");
+        assert!(!state.clients.contains_key("client-a"));
+        assert!(state.clients.contains_key("client-b"));
+        assert!(state.clients.contains_key("client-c"));
+    }
+
+    #[test]
+    fn stale_client_is_evicted_and_unlistened() {
+        let app = mock_app();
+        let clock = Arc::new(ManualClock::new());
+        let registry = EventRegistry::with_clock(
+            app.handle().clone(),
+            ClientOptions {
+                ttl: Duration::from_millis(100),
+                ..ClientOptions::default()
+            },
+            clock.clone(),
+        );
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+        registry.poll("client-a", 0).expect("轮询");
+
+        clock.advance(1_000);
+        registry.sweep();
+
+        let state = registry.delivery.state.lock().expect("锁");
+        assert!(!state.clients.contains_key("client-a"));
+    }
+
+    #[test]
+    fn enqueue_injects_synthetic_event() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry.enqueue(
+            "client-a",
+            "__tauri_channel__",
+            serde_json::json!({ "callbackId": 7 }),
+        );
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].event, "__tauri_channel__");
+        assert_eq!(
+            outcome.events[0].payload,
+            serde_json::json!({ "callbackId": 7 })
+        );
     }
 }

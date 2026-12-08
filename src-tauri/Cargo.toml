@@ -31,3 +31,8 @@ url = "2"
 
 [features]
 default = []
+
+[dev-dependencies]
+# `tauri::test`（MockRuntime）用于在单元测试里真实地 emit / emit_to，
+# 验证事件目标语义与官方一致。
+tauri = { version = "2.10", features = ["test"] }
