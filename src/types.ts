@@ -17,7 +17,7 @@ export interface BridgeDescriptor {
   token?: string
   /** 宿主应用标识（`app.config().identifier`）。 */
   app?: string
-  /** 进程启动时刻（Unix 毫秒）。 */
+  /** 插件初始化时刻（Unix 毫秒，近似进程启动）。 */
   startedAt?: number
 }
 
@@ -34,7 +34,7 @@ export interface BridgeHealth {
   app?: string
   /** 承载 IPC 的 webview 标签。 */
   webview?: string
-  /** 进程启动时刻（Unix 毫秒）。 */
+  /** 插件初始化时刻（Unix 毫秒，近似进程启动）。 */
   startedAt?: number
 }
 

@@ -36,7 +36,7 @@ pub(crate) struct Descriptor {
     pub token: String,
     /// 宿主应用标识（`app.config().identifier`）。
     pub app: String,
-    /// 进程启动时刻（Unix 毫秒）。
+    /// 插件初始化时刻（Unix 毫秒，近似进程启动）。
     pub started_at: u64,
 }
 

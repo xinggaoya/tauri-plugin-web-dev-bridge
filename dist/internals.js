@@ -2,6 +2,79 @@ import { CHANNEL_EVENT_NAME } from './constants';
 import { base64ToArrayBuffer } from './serialize';
 const EVENT_LISTEN_CMD = 'plugin:event|listen';
 const EVENT_UNLISTEN_CMD = 'plugin:event|unlisten';
+/** callback id 的取值上界（u32）。 */
+const U32_MAX = 0xffffffff;
+/**
+ * 本页的随机种子（兜底路径用）。
+ *
+ * **每个页面一份**：模块初始化时用 `Math.random()` 生成一次。
+ * 不同页面的种子不同，因此兜底路径给出的 id 序列也不会相同。
+ */
+const PAGE_SEED = Math.floor(Math.random() * 0x100000000) >>> 0;
+/**
+ * 从 `crypto.getRandomValues` 取一个随机 u32。
+ *
+ * 与官方 `tauri/scripts/core.js` 的 `uid()` 完全一致。
+ *
+ * 能力不可用时（非安全上下文 / 老浏览器 / 测试替换）返回 `null`，
+ * 由调用方走兜底路径。
+ */
+function defaultRandomU32() {
+    const cryptoApi = globalThis.crypto;
+    if (!cryptoApi || typeof cryptoApi.getRandomValues !== 'function')
+        return null;
+    try {
+        const buffer = new Uint32Array(1);
+        cryptoApi.getRandomValues(buffer);
+        return buffer[0] >>> 0;
+    }
+    catch {
+        return null;
+    }
+}
+/**
+ * 创建一个 callback id 分配器。
+ *
+ * ## 为什么必须是随机 id
+ *
+ * 真实 webview 里的 Channel 认领表是**整个 webview 共享**的，键**只有数字 id**。
+ * 浏览器侧若用「从 1 开始递增」的 id，两个标签页的第一个 Channel 都会是 `1`
+ * → 后认领者覆盖先认领者 → 先认领者永远收不到消息，
+ * 后认领者却收到先认领者的负载（跨客户端错投 + 数据泄漏）。
+ *
+ * 因此这里与官方 `tauri/scripts/core.js` 保持一致：**随机 u32**。
+ *
+ * ## 兜底路径
+ *
+ * `crypto.getRandomValues` 不可用时退回「per-page 随机种子 + 计数器」：
+ * `id = (seed ^ (++counter)) >>> 0`。种子在**模块初始化**时生成一次，
+ * 因此不同页面的序列不会相同。
+ */
+export function createCallbackIdAllocator(options = {}) {
+    const random = options.random ?? defaultRandomU32;
+    const seed = (options.seed ?? PAGE_SEED) >>> 0;
+    let counter = 0;
+    return {
+        next() {
+            // 优先走随机 u32（官方实现的做法）。
+            // 随机到 0 时重取：0 不是合法的 callback id。
+            for (let attempt = 0; attempt < 8; attempt += 1) {
+                const value = random();
+                if (value !== null && value > 0)
+                    return value >>> 0;
+            }
+            // 兜底：per-page 随机种子 + 计数器。
+            // xor 结果为 0 只在 `counter === seed` 时出现，再加一次即可。
+            do {
+                counter += 1;
+                const value = (seed ^ counter) >>> 0;
+                if (value > 0)
+                    return value;
+            } while (counter < U32_MAX);
+            return 1;
+        },
+    };
+}
 /**
  * 规范化订阅目标。
  *
@@ -22,6 +95,27 @@ function normalizeTarget(target) {
     return { kind: 'Any' };
 }
 /**
+ * 把 `raw` 里的 base64 字段还原成 `ArrayBuffer`。
+ *
+ * 真实 webview 的 Channel 消息在小二进制路径上是 `{ message: ArrayBuffer, index }`，
+ * 而官方 IPC 序列化会把**嵌套**的 `ArrayBuffer` 变成数字数组——
+ * 因此真实 webview 里的 init script 在**投递前**就把这类字段转成 base64 放进 `raw`，
+ * 这里负责还原（`data` 的其余部分保持原样）。
+ */
+function restoreRawFields(data, raw) {
+    if (!raw || typeof raw !== 'object')
+        return data;
+    if (typeof data !== 'object' || data === null || Array.isArray(data))
+        return data;
+    const restored = { ...data };
+    for (const [key, value] of Object.entries(raw)) {
+        if (typeof value === 'string') {
+            restored[key] = base64ToArrayBuffer(value);
+        }
+    }
+    return restored;
+}
+/**
  * 构造一份 `window.__TAURI_INTERNALS__` 的浏览器实现。
  *
  * 官方 `@tauri-apps/api` 的所有能力最终都收敛到这一个对象上
@@ -38,9 +132,16 @@ export function createTauriInternals(options) {
     const callbacks = new Map();
     /** 事件名 → (handlerId → 桥端订阅 id)。 */
     const eventListeners = new Map();
-    let callbackId = 1;
+    /**
+     * callback id 分配器。
+     *
+     * 用**随机 u32** 而不是递增计数器：真实 webview 的 Channel 认领表是整个
+     * webview 共享的，递增 id 会让多个浏览器标签页串号（详见
+     * `createCallbackIdAllocator` 的注释）。
+     */
+    const callbackIds = options.callbackIds ?? createCallbackIdAllocator();
     const transformCallback = (callback, once = false) => {
-        const id = callbackId++;
+        const id = callbackIds.next();
         if (once) {
             callbacks.set(id, (payload) => {
                 callbacks.delete(id);
@@ -142,6 +243,8 @@ export function createTauriInternals(options) {
             if (payload.encoding === 'base64' && typeof data === 'string') {
                 data = base64ToArrayBuffer(data);
             }
+            // 对象里的二进制字段（`raw`）还原成 `ArrayBuffer`。
+            data = restoreRawFields(data, payload.raw);
             runCallback(callbackId, data);
             return;
         }
