@@ -46,7 +46,7 @@ pub(crate) struct BridgeContext<R: Runtime> {
     pub(crate) webview_label: String,
     /// 单次调用超时。
     pub(crate) timeout: Duration,
-    /// 进程启动时刻（Unix 毫秒）。
+    /// 插件初始化时刻（Unix 毫秒，近似进程启动）。
     pub(crate) started_at: u64,
     /// 宿主应用标识（`app.config().identifier`）。
     pub(crate) app_id: String,
@@ -197,10 +197,18 @@ pub(crate) async fn invoke_with_headers<R: Runtime>(
 /// 因此必须在命令真正执行**之前**把 id 与浏览器客户端绑定起来，
 /// 否则命令返回后的推送会丢。
 ///
+/// 同时把 id **登记到 Rust 侧的认领表**：`handle_channel_payload` 会校验
+/// 「(clientId, callbackId) 是这个客户端认领过的」，
+/// 否则任何能 `app.emit` 的代码都能往任意客户端队列里写任意负载。
+///
 /// `eval` 以闭包传入：单元测试要能观察执行了哪些脚本
 /// （`tauri::test` 的 MockRuntime 不暴露 webview dispatcher，读不到 eval 记录）。
-fn claim_channel_ids<E>(args: &InvokeArgs, client_id: &str, eval: E)
-where
+fn claim_channel_ids<E>(
+    args: &InvokeArgs,
+    client_id: &str,
+    claims: &channel::ChannelClaims,
+    eval: E,
+) where
     E: FnMut(String) -> Result<(), String>,
 {
     let InvokeArgs::Json(value) = args else {
@@ -211,6 +219,7 @@ where
     if ids.is_empty() {
         return;
     }
+    claims.claim(client_id, &ids);
     channel::claim_channels(&ids, client_id, eval);
 }
 
@@ -248,7 +257,7 @@ async fn dispatch_ipc<R: Runtime>(
 
     // 先认领 Channel：必须在命令执行**之前**完成，
     // 否则命令返回之后的 Channel 推送找不到归属的客户端。
-    claim_channel_ids(&args, client_id, |script| {
+    claim_channel_ids(&args, client_id, channel::claims(), |script| {
         webview.eval(script).map_err(|error| error.to_string())
     });
 
@@ -353,6 +362,7 @@ mod tests {
         claim_channel_ids, response_body_to_outcome, sanitize_headers, validate_headers,
         BridgeContext, InvokeArgs, InvokeOutcome,
     };
+    use crate::channel;
     use crate::events::EventRegistry;
     use serde_json::json;
     use std::collections::HashMap;
@@ -588,7 +598,8 @@ mod tests {
         }));
 
         let mut scripts = Vec::new();
-        claim_channel_ids(&args, "client-a", |script| {
+        let claims = channel::ChannelClaims::new();
+        claim_channel_ids(&args, "client-a", &claims, |script| {
             scripts.push(script);
             Ok(())
         });
@@ -604,13 +615,34 @@ mod tests {
     }
 
     #[test]
+    fn claim_channel_ids_records_the_claimed_ids() {
+        // 认领必须**登记**到 Rust 侧的认领表：
+        // 否则 `handle_channel_payload` 无法区分「桥自己认领过的 id」
+        // 与「任何人伪造的转发事件」。
+        let args = InvokeArgs::Json(json!({
+            "channel": "__CHANNEL__:7",
+            "other": { "nested": "__CHANNEL__:3" }
+        }));
+
+        let claims = channel::ChannelClaims::new();
+        claim_channel_ids(&args, "client-a", &claims, |_script| Ok(()));
+
+        assert!(claims.contains("client-a", 7));
+        assert!(claims.contains("client-a", 3));
+        // 不属于别的客户端。
+        assert!(!claims.contains("client-b", 7));
+    }
+
+    #[test]
     fn claim_channel_ids_ignores_raw_arguments() {
         let args = InvokeArgs::Raw(vec![1, 2, 3]);
         let mut scripts = Vec::new();
-        claim_channel_ids(&args, "client-a", |script| {
+        let claims = channel::ChannelClaims::new();
+        claim_channel_ids(&args, "client-a", &claims, |script| {
             scripts.push(script);
             Ok(())
         });
         assert!(scripts.is_empty());
+        assert_eq!(claims.claimed_count("client-a"), 0);
     }
 }

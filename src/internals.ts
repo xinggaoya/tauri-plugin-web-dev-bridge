@@ -28,10 +28,111 @@ export interface CreateInternalsOptions {
   webviewLabel?: string
   /** 首次订阅事件时回调（用于懒启动事件轮询）。 */
   onEventSubscribed?: () => void
+  /** callback id 分配器（默认随机 u32；测试可注入）。 */
+  callbackIds?: CallbackIdAllocator
 }
 
 const EVENT_LISTEN_CMD = 'plugin:event|listen'
 const EVENT_UNLISTEN_CMD = 'plugin:event|unlisten'
+
+/** callback id 的取值上界（u32）。 */
+const U32_MAX = 0xffffffff
+
+/**
+ * 本页的随机种子（兜底路径用）。
+ *
+ * **每个页面一份**：模块初始化时用 `Math.random()` 生成一次。
+ * 不同页面的种子不同，因此兜底路径给出的 id 序列也不会相同。
+ */
+const PAGE_SEED: number = Math.floor(Math.random() * 0x100000000) >>> 0
+
+/**
+ * callback id 分配器。
+ *
+ * 分配出去的 id 会被官方 `@tauri-apps/api` 的 `Channel` 序列化成
+ * `__CHANNEL__:<id>`，并最终在**真实 webview** 里被认领。
+ */
+export interface CallbackIdAllocator {
+  /** 分配一个新的 callback id（`> 0` 的 u32）。 */
+  next(): number
+}
+
+/** 分配器的可替换依赖（测试用）。 */
+export interface CallbackIdAllocatorOptions {
+  /**
+   * 随机源：返回随机的 u32。
+   *
+   * 返回 `null` 表示「随机能力不可用」，此时走兜底路径。
+   */
+  random?: () => number | null
+  /** 本页的随机种子（兜底路径用；缺省取模块级种子）。 */
+  seed?: number
+}
+
+/**
+ * 从 `crypto.getRandomValues` 取一个随机 u32。
+ *
+ * 与官方 `tauri/scripts/core.js` 的 `uid()` 完全一致。
+ *
+ * 能力不可用时（非安全上下文 / 老浏览器 / 测试替换）返回 `null`，
+ * 由调用方走兜底路径。
+ */
+function defaultRandomU32(): number | null {
+  const cryptoApi = globalThis.crypto
+  if (!cryptoApi || typeof cryptoApi.getRandomValues !== 'function') return null
+  try {
+    const buffer = new Uint32Array(1)
+    cryptoApi.getRandomValues(buffer)
+    return buffer[0] >>> 0
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 创建一个 callback id 分配器。
+ *
+ * ## 为什么必须是随机 id
+ *
+ * 真实 webview 里的 Channel 认领表是**整个 webview 共享**的，键**只有数字 id**。
+ * 浏览器侧若用「从 1 开始递增」的 id，两个标签页的第一个 Channel 都会是 `1`
+ * → 后认领者覆盖先认领者 → 先认领者永远收不到消息，
+ * 后认领者却收到先认领者的负载（跨客户端错投 + 数据泄漏）。
+ *
+ * 因此这里与官方 `tauri/scripts/core.js` 保持一致：**随机 u32**。
+ *
+ * ## 兜底路径
+ *
+ * `crypto.getRandomValues` 不可用时退回「per-page 随机种子 + 计数器」：
+ * `id = (seed ^ (++counter)) >>> 0`。种子在**模块初始化**时生成一次，
+ * 因此不同页面的序列不会相同。
+ */
+export function createCallbackIdAllocator(
+  options: CallbackIdAllocatorOptions = {},
+): CallbackIdAllocator {
+  const random = options.random ?? defaultRandomU32
+  const seed = (options.seed ?? PAGE_SEED) >>> 0
+  let counter = 0
+
+  return {
+    next(): number {
+      // 优先走随机 u32（官方实现的做法）。
+      // 随机到 0 时重取：0 不是合法的 callback id。
+      for (let attempt = 0; attempt < 8; attempt += 1) {
+        const value = random()
+        if (value !== null && value > 0) return value >>> 0
+      }
+      // 兜底：per-page 随机种子 + 计数器。
+      // xor 结果为 0 只在 `counter === seed` 时出现，再加一次即可。
+      do {
+        counter += 1
+        const value = (seed ^ counter) >>> 0
+        if (value > 0) return value
+      } while (counter < U32_MAX)
+      return 1
+    },
+  }
+}
 
 /** 事件订阅的目标（与官方 `EventTarget` 一致）。 */
 interface EventTargetLike {
@@ -112,10 +213,17 @@ export function createTauriInternals(options: CreateInternalsOptions): TauriInte
   const callbacks = new Map<number, TauriCallback>()
   /** 事件名 → (handlerId → 桥端订阅 id)。 */
   const eventListeners = new Map<string, Map<number, number>>()
-  let callbackId = 1
+  /**
+   * callback id 分配器。
+   *
+   * 用**随机 u32** 而不是递增计数器：真实 webview 的 Channel 认领表是整个
+   * webview 共享的，递增 id 会让多个浏览器标签页串号（详见
+   * `createCallbackIdAllocator` 的注释）。
+   */
+  const callbackIds = options.callbackIds ?? createCallbackIdAllocator()
 
   const transformCallback = (callback: TauriCallback, once = false): number => {
-    const id = callbackId++
+    const id = callbackIds.next()
     if (once) {
       callbacks.set(id, (payload) => {
         callbacks.delete(id)

@@ -35,6 +35,9 @@
 //! 核心事件插件的 `emit` 属于 `core:event:default`（`core:default` 的一部分），
 //! 宿主应用**零改动**即可放行；代价是宿主 capability 里需要包含 `core:event:default`。
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
 use serde_json::{json, Value};
 use tauri::{AppHandle, Listener, Runtime};
 
@@ -60,6 +63,117 @@ pub(crate) const CHANNEL_BRIDGE_EVENT_NAME: &str = "tauri-web-dev-bridge:channel
 ///
 /// `core:event:allow-emit` 属于 `core:event:default`，宿主应用默认放行。
 pub(crate) const EVENT_EMIT_COMMAND: &str = "plugin:event|emit";
+
+/// 每个客户端最多保留多少个已认领的 callback id。
+///
+/// 认领表必须有界：客户端可以不断用新的 Channel 发起命令，每次都会认领新 id，
+/// 不设上限的话长时间运行的进程会被撑爆。
+pub(crate) const MAX_CLAIMED_CALLBACKS_PER_CLIENT: usize = 256;
+
+/// 最多跟踪多少个客户端（超出时整体淘汰最老的客户端）。
+pub(crate) const MAX_TRACKED_CLIENTS: usize = 64;
+
+/// 认领表的状态。
+#[derive(Default)]
+struct ClaimsState {
+    /// clientId → 已认领的 callback id（先进先出）。
+    clients: HashMap<String, VecDeque<u32>>,
+    /// 客户端的登记顺序（用于整体淘汰最老的客户端）。
+    order: VecDeque<String>,
+}
+
+/// 有界的「已认领 callback id」表。
+///
+/// ## 为什么需要它
+///
+/// 真实 webview 里的认领表是**整个 webview 共享**的，键**只有数字 id**。
+/// Rust 侧必须知道「哪些 (clientId, callbackId) 组合是桥自己认领过的」，
+/// 否则任何能 `app.emit` 的代码都能伪造一条转发事件，
+/// 往任意客户端的队列里写任意负载（跨客户端数据泄漏）。
+///
+/// ## 生命周期
+///
+/// 认领信息**不跟随**事件客户端的生命周期（`events.rs` 的客户端表）：
+/// Channel 可以在命令返回之后继续推送消息，提前释放会让后续消息丢失。
+/// 因此这里自己管有界策略：
+/// - 每个客户端最多保留 [`MAX_CLAIMED_CALLBACKS_PER_CLIENT`] 个 id，超出淘汰最旧的；
+/// - 最多跟踪 [`MAX_TRACKED_CLIENTS`] 个客户端，超出整体淘汰最老的客户端。
+#[derive(Clone, Default)]
+pub(crate) struct ChannelClaims {
+    inner: Arc<Mutex<ClaimsState>>,
+}
+
+impl ChannelClaims {
+    /// 创建一张空的认领表。
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ClaimsState> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 登记一次认领（派发命令前调用）。
+    ///
+    /// 同一个 id 重复认领不会占用额外名额。
+    pub(crate) fn claim(&self, client_id: &str, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+
+        // 客户端数量有界：超出时整体淘汰最老的客户端。
+        if !state.clients.contains_key(client_id) {
+            while state.clients.len() >= MAX_TRACKED_CLIENTS {
+                let Some(oldest) = state.order.pop_front() else {
+                    break;
+                };
+                state.clients.remove(&oldest);
+            }
+            state.order.push_back(client_id.to_string());
+        }
+
+        let bucket = state.clients.entry(client_id.to_string()).or_default();
+        for id in ids {
+            if bucket.contains(id) {
+                continue;
+            }
+            bucket.push_back(*id);
+            // 每个客户端的 id 数量有界：超出时淘汰最旧的。
+            while bucket.len() > MAX_CLAIMED_CALLBACKS_PER_CLIENT {
+                bucket.pop_front();
+            }
+        }
+    }
+
+    /// `(clientId, callbackId)` 是否是**已认领**的组合。
+    pub(crate) fn contains(&self, client_id: &str, callback_id: u32) -> bool {
+        let state = self.lock();
+        state
+            .clients
+            .get(client_id)
+            .is_some_and(|bucket| bucket.contains(&callback_id))
+    }
+
+    /// 某客户端当前登记的 id 数量（测试与排查用）。
+    #[allow(dead_code)]
+    pub(crate) fn claimed_count(&self, client_id: &str) -> usize {
+        let state = self.lock();
+        state.clients.get(client_id).map_or(0, VecDeque::len)
+    }
+}
+
+/// 进程级的认领表（默认实例）。
+static DEFAULT_CLAIMS: OnceLock<ChannelClaims> = OnceLock::new();
+
+/// 进程级的认领表。
+///
+/// 真实 webview 里的认领表是**整个 webview 共享**的，
+/// 因此 Rust 侧也必须是**进程级**的一份：派发命令的一方登记，
+/// 收到转发事件的一方校验——两边必须看同一张表。
+pub(crate) fn claims() -> &'static ChannelClaims {
+    DEFAULT_CLAIMS.get_or_init(ChannelClaims::new)
+}
 
 /// 深度扫描 JSON，收集所有形如 `__CHANNEL__:<u32>` 的字符串里的 callback id。
 ///
@@ -186,11 +300,14 @@ struct ChannelMessage {
 /// 处理一条 Channel 消息：写进目标客户端的队列。
 ///
 /// 这是转发链路的**核心逻辑**（与 IPC 无关），单独拆出来是为了能直接单测。
+///
+/// `payload` 按**所有权**取入：解析后直接用，不必再克隆一份。
 pub(crate) fn handle_channel_payload<R: Runtime>(
     registry: &EventRegistry<R>,
-    payload: &Value,
+    claims: &ChannelClaims,
+    payload: Value,
 ) -> Result<(), String> {
-    let message: ChannelMessage = serde_json::from_value(payload.clone())
+    let message: ChannelMessage = serde_json::from_value(payload)
         .map_err(|error| format!("Channel 消息参数非法: {error}"))?;
 
     // clientId 是客户端可控的输入，会作为客户端表的键。
@@ -199,10 +316,22 @@ pub(crate) fn handle_channel_payload<R: Runtime>(
     let callback_id = u32::try_from(message.callback_id)
         .map_err(|_| format!("callbackId 越界: {}", message.callback_id))?;
 
+    // 只接受**该客户端已认领**的 callback id。
+    //
+    // 转发事件是**应用级**的：任何能 `app.emit` 的代码都能发一条，
+    // 不校验的话就能往任意客户端的队列里写任意负载。
+    if !claims.contains(&message.client_id, callback_id) {
+        log::debug!(
+            "[web-dev-bridge] 丢弃未认领的 Channel 消息: client={} callback={}",
+            message.client_id,
+            callback_id
+        );
+        return Ok(());
+    }
+
     let mut event_payload = json!({
         "clientId": message.client_id,
         "callbackId": callback_id,
-        "data": message.data,
     });
     // `encoding` 只在传入时出现。
     if let Some(encoding) = message.encoding {
@@ -226,6 +355,8 @@ pub(crate) fn handle_channel_payload<R: Runtime>(
         }
         event_payload["raw"] = raw;
     }
+    // `data` 直接搬过去（`message` 是自有值，不必再克隆一份）。
+    event_payload["data"] = message.data;
 
     registry.enqueue(&message.client_id, CHANNEL_EVENT_NAME, event_payload);
     Ok(())
@@ -234,11 +365,12 @@ pub(crate) fn handle_channel_payload<R: Runtime>(
 /// 处理一条**事件负载**（JSON 字符串）形式的 Channel 消息。
 pub(crate) fn handle_channel_message<R: Runtime>(
     registry: &EventRegistry<R>,
+    claims: &ChannelClaims,
     payload: &str,
 ) -> Result<(), String> {
     let value: Value = serde_json::from_str(payload)
         .map_err(|error| format!("Channel 消息不是合法 JSON: {error}"))?;
-    handle_channel_payload(registry, &value)
+    handle_channel_payload(registry, claims, value)
 }
 
 /// 注册 Rust 侧的 Channel 转发监听器。
@@ -250,9 +382,11 @@ pub(crate) fn handle_channel_message<R: Runtime>(
 pub(crate) fn register_channel_listener<R: Runtime>(
     app: &AppHandle<R>,
     registry: EventRegistry<R>,
+    claims: &ChannelClaims,
 ) -> u32 {
+    let claims = claims.clone();
     app.listen(CHANNEL_BRIDGE_EVENT_NAME, move |event| {
-        if let Err(error) = handle_channel_message(&registry, event.payload()) {
+        if let Err(error) = handle_channel_message(&registry, &claims, event.payload()) {
             // 非法消息只丢弃并记日志：不能影响应用本身。
             log::warn!("[web-dev-bridge] 丢弃非法 Channel 消息: {error}");
         }
@@ -263,8 +397,9 @@ pub(crate) fn register_channel_listener<R: Runtime>(
 mod tests {
     use super::{
         claim_channels, claim_script, collect_channel_ids, handle_channel_message,
-        handle_channel_payload, init_script, register_channel_listener, CHANNEL_BRIDGE_EVENT_NAME,
-        CHANNEL_EVENT_NAME, CHANNEL_ID_PREFIX, EVENT_EMIT_COMMAND,
+        handle_channel_payload, init_script, register_channel_listener, ChannelClaims,
+        CHANNEL_BRIDGE_EVENT_NAME, CHANNEL_EVENT_NAME, CHANNEL_ID_PREFIX, EVENT_EMIT_COMMAND,
+        MAX_CLAIMED_CALLBACKS_PER_CLIENT, MAX_TRACKED_CLIENTS,
     };
     use crate::events::EventRegistry;
     use serde_json::json;
@@ -284,6 +419,13 @@ mod tests {
 
     fn mock_registry(app: &App<MockRuntime>) -> EventRegistry<MockRuntime> {
         EventRegistry::new(app.handle().clone())
+    }
+
+    /// 构造一张认领表（已认领给定的 id）。
+    fn claims_for(client_id: &str, ids: &[u32]) -> ChannelClaims {
+        let claims = ChannelClaims::new();
+        claims.claim(client_id, ids);
+        claims
     }
 
     #[test]
@@ -421,7 +563,8 @@ mod tests {
 
         handle_channel_payload(
             &registry,
-            &json!({ "clientId": "client-a", "callbackId": 7, "data": { "progress": 42 } }),
+            &claims_for("client-a", &[7]),
+            json!({ "clientId": "client-a", "callbackId": 7, "data": { "progress": 42 } }),
         )
         .expect("应当成功");
 
@@ -441,7 +584,8 @@ mod tests {
 
         handle_channel_payload(
             &registry,
-            &json!({
+            &claims_for("client-a", &[3]),
+            json!({
                 "clientId": "client-a",
                 "callbackId": 3,
                 "data": "aGVsbG8=",
@@ -472,7 +616,8 @@ mod tests {
         // `data` 只保留其余的 JSON 字段。
         handle_channel_payload(
             &registry,
-            &json!({
+            &claims_for("client-a", &[5]),
+            json!({
                 "clientId": "client-a",
                 "callbackId": 5,
                 "data": { "index": 0 },
@@ -501,7 +646,8 @@ mod tests {
 
         let error = handle_channel_payload(
             &registry,
-            &json!({ "clientId": "非法 client", "callbackId": 1, "data": null }),
+            &claims_for("client-a", &[1]),
+            json!({ "clientId": "非法 client", "callbackId": 1, "data": null }),
         )
         .expect_err("非法 clientId 应当失败");
         assert!(error.contains("clientId"));
@@ -514,7 +660,8 @@ mod tests {
 
         let error = handle_channel_payload(
             &registry,
-            &json!({ "clientId": "client-a", "callbackId": 4294967296u64, "data": null }),
+            &claims_for("client-a", &[1]),
+            json!({ "clientId": "client-a", "callbackId": 4294967296u64, "data": null }),
         )
         .expect_err("越界的 callbackId 应当失败");
         assert!(error.contains("callbackId"));
@@ -527,7 +674,8 @@ mod tests {
 
         let error = handle_channel_payload(
             &registry,
-            &json!({
+            &claims_for("client-a", &[1]),
+            json!({
                 "clientId": "client-a",
                 "callbackId": 1,
                 "data": "aGVsbG8=",
@@ -545,7 +693,8 @@ mod tests {
 
         let error = handle_channel_payload(
             &registry,
-            &json!({
+            &claims_for("client-a", &[1]),
+            json!({
                 "clientId": "client-a",
                 "callbackId": 1,
                 "data": { "index": 0 },
@@ -561,7 +710,8 @@ mod tests {
         let app = mock_app();
         let registry = mock_registry(&app);
 
-        let error = handle_channel_message(&registry, "not json").expect_err("非法 JSON 应当失败");
+        let error = handle_channel_message(&registry, &ChannelClaims::new(), "not json")
+            .expect_err("非法 JSON 应当失败");
         assert!(error.contains("JSON"));
     }
 
@@ -571,7 +721,8 @@ mod tests {
         // 应当被 Rust 侧监听器接住并写进客户端队列。
         let app = mock_app();
         let registry = mock_registry(&app);
-        register_channel_listener(app.handle(), registry.clone());
+        let claims = claims_for("client-a", &[7]);
+        register_channel_listener(app.handle(), registry.clone(), &claims);
 
         app.emit(
             CHANNEL_BRIDGE_EVENT_NAME,
@@ -592,7 +743,8 @@ mod tests {
     fn emitted_channel_event_with_invalid_payload_is_dropped() {
         let app = mock_app();
         let registry = mock_registry(&app);
-        register_channel_listener(app.handle(), registry.clone());
+        let claims = claims_for("client-a", &[7]);
+        register_channel_listener(app.handle(), registry.clone(), &claims);
 
         app.emit(
             CHANNEL_BRIDGE_EVENT_NAME,
@@ -602,5 +754,116 @@ mod tests {
 
         let outcome = registry.poll("client-a", 0).expect("轮询");
         assert!(outcome.events.is_empty(), "非法消息不应入队");
+    }
+
+    #[test]
+    fn emitted_channel_event_for_unclaimed_callback_is_dropped() {
+        // 转发事件是应用级的：任何能 `app.emit` 的代码都能发一条。
+        // 未认领的 (clientId, callbackId) 必须丢弃。
+        let app = mock_app();
+        let registry = mock_registry(&app);
+        let claims = claims_for("client-a", &[7]);
+        register_channel_listener(app.handle(), registry.clone(), &claims);
+
+        app.emit(
+            CHANNEL_BRIDGE_EVENT_NAME,
+            json!({ "clientId": "client-a", "callbackId": 999, "data": { "evil": true } }),
+        )
+        .expect("触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert!(outcome.events.is_empty(), "未认领的消息不应入队");
+    }
+
+    // ---- 认领表 ----
+
+    #[test]
+    fn claimed_callbacks_are_recorded_per_client() {
+        let claims = ChannelClaims::new();
+        claims.claim("client-a", &[1, 2]);
+
+        assert!(claims.contains("client-a", 1));
+        assert!(claims.contains("client-a", 2));
+        // 别的客户端没认领过。
+        assert!(!claims.contains("client-b", 1));
+        assert_eq!(claims.claimed_count("client-a"), 2);
+        assert_eq!(claims.claimed_count("client-b"), 0);
+    }
+
+    #[test]
+    fn claiming_the_same_id_twice_does_not_duplicate_it() {
+        let claims = ChannelClaims::new();
+        claims.claim("client-a", &[7]);
+        claims.claim("client-a", &[7]);
+
+        assert_eq!(claims.claimed_count("client-a"), 1);
+        assert!(claims.contains("client-a", 7));
+    }
+
+    #[test]
+    fn claimed_callbacks_are_bounded_per_client() {
+        let claims = ChannelClaims::new();
+        let ids: Vec<u32> = (1..=300).collect();
+        claims.claim("client-a", &ids);
+
+        assert_eq!(
+            claims.claimed_count("client-a"),
+            MAX_CLAIMED_CALLBACKS_PER_CLIENT
+        );
+        // 超出上限时淘汰**最旧**的。
+        assert!(!claims.contains("client-a", 1));
+        assert!(claims.contains("client-a", 300));
+    }
+
+    #[test]
+    fn claimed_callbacks_are_bounded_across_clients() {
+        let claims = ChannelClaims::new();
+        for index in 0..(MAX_TRACKED_CLIENTS + 10) {
+            claims.claim(&format!("client-{index}"), &[index as u32 + 1]);
+        }
+
+        // 最老的客户端被整体淘汰（每来一个新客户端就淘汰一个）。
+        assert!(!claims.contains("client-0", 1));
+        assert!(!claims.contains("client-1", 2));
+        // 剩下的最老的一个还在。
+        assert!(claims.contains("client-11", 12));
+        // 最新的客户端还在。
+        let newest = format!("client-{}", MAX_TRACKED_CLIENTS + 9);
+        assert!(claims.contains(&newest, MAX_TRACKED_CLIENTS as u32 + 10));
+    }
+
+    #[test]
+    fn channel_payload_for_unclaimed_callback_is_dropped() {
+        let app = mock_app();
+        let registry = mock_registry(&app);
+        let claims = ChannelClaims::new();
+
+        handle_channel_payload(
+            &registry,
+            &claims,
+            json!({ "clientId": "client-a", "callbackId": 7, "data": { "progress": 42 } }),
+        )
+        .expect("未认领的消息应当被丢弃而不是报错");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert!(outcome.events.is_empty(), "未认领的消息不应入队");
+    }
+
+    #[test]
+    fn channel_payload_claimed_by_another_client_is_dropped() {
+        let app = mock_app();
+        let registry = mock_registry(&app);
+        // id 7 是 client-a 认领的。
+        let claims = claims_for("client-a", &[7]);
+
+        handle_channel_payload(
+            &registry,
+            &claims,
+            json!({ "clientId": "client-b", "callbackId": 7, "data": { "progress": 42 } }),
+        )
+        .expect("未认领的组合应当被丢弃而不是报错");
+
+        let outcome = registry.poll("client-b", 0).expect("轮询");
+        assert!(outcome.events.is_empty(), "别人的 id 不应入队");
     }
 }

@@ -170,10 +170,10 @@ impl BridgeConfig {
 pub struct BridgeState {
     pub(crate) config: BridgeConfig,
     pub(crate) app: AppHandle<Wry>,
-    /// 进程启动时刻（Unix 毫秒）。
+    /// 插件初始化时刻（Unix 毫秒）。
     ///
     /// 在插件 `initialize` 阶段采集——那是应用生命周期里最早的时刻，
-    /// 比 `setup` 钩子里的 `start()` 更接近「进程启动时刻」。
+    /// 因此**近似**进程启动时刻，但不是严格的进程创建时间（跨平台取后者代价高）。
     pub(crate) started_at: u64,
 }
 
@@ -533,7 +533,10 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
     //
     //    监听器持有注册表的一份克隆（内部是 `Arc`，与上下文里的是同一份状态），
     //    因此**不需要**把注册表登记成 managed state。
-    channel::register_channel_listener(&context.app.clone(), registry.clone());
+    //
+    //    认领表用**进程级**的那一份（`channel::claims()`）：它必须与
+    //    `dispatch_ipc` 登记时看到的是同一张表。
+    channel::register_channel_listener(&context.app.clone(), registry.clone(), channel::claims());
 
     // 6. 登记句柄。
     //

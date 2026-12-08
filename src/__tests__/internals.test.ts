@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it, vi } from 'vitest'
-import { createTauriInternals } from '../internals'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createCallbackIdAllocator, createTauriInternals } from '../internals'
 import { bytesToBase64 } from '../serialize'
 import type { BridgeTransport } from '../transport'
 import type { InvokeOptions } from '../types'
@@ -399,6 +399,24 @@ describe('createTauriInternals', () => {
     expect(received.message).toBeInstanceOf(ArrayBuffer)
   })
 
+  it('__tauri_channel__ 事件只投给对应的 callback id', () => {
+    const { transport } = createTransport()
+    const { internals, dispatchEvent } = createTauriInternals({ transport, windowLabel: 'main' })
+
+    const first = vi.fn()
+    const second = vi.fn()
+    internals.transformCallback(first)
+    const secondId = internals.transformCallback(second)
+
+    dispatchEvent({
+      event: '__tauri_channel__',
+      payload: { callbackId: secondId, data: { n: 2 } },
+    })
+
+    expect(second).toHaveBeenCalledWith({ n: 2 })
+    expect(first).not.toHaveBeenCalled()
+  })
+
   it('target 是字符串时按 AnyLabel 订阅', async () => {
     const { transport, invoke } = createTransport()
     const { internals } = createTauriInternals({ transport, windowLabel: 'main' })
@@ -438,6 +456,124 @@ describe('createTauriInternals', () => {
     await internals.invoke('plugin:event|listen', { event: 'traffic-data', handler: handlerId })
 
     expect(onEventSubscribed).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('callback id 分配', () => {
+  afterEach(() => {
+    // `vi.stubGlobal` 不会随 `restoreMocks` 自动回滚，必须显式清掉。
+    vi.unstubAllGlobals()
+  })
+
+  it('同一页面内的 callback id 互不相同，且都是 u32', () => {
+    const { transport } = createTransport()
+    const { internals } = createTauriInternals({ transport, windowLabel: 'main' })
+
+    const ids = new Set<number>()
+    for (let index = 0; index < 200; index += 1) {
+      const id = internals.transformCallback(vi.fn())
+      expect(Number.isInteger(id)).toBe(true)
+      expect(id).toBeGreaterThan(0)
+      expect(id).toBeLessThanOrEqual(0xffffffff)
+      ids.add(id)
+    }
+    expect(ids.size).toBe(200)
+  })
+
+  it('优先使用 crypto.getRandomValues 给出的随机 u32', () => {
+    const getRandomValues = vi.fn((array: Uint32Array) => {
+      array[0] = 0xdeadbeef
+      return array
+    })
+    vi.stubGlobal('crypto', { getRandomValues })
+
+    const { transport } = createTransport()
+    const { internals } = createTauriInternals({ transport, windowLabel: 'main' })
+
+    expect(internals.transformCallback(vi.fn())).toBe(0xdeadbeef)
+    expect(getRandomValues).toHaveBeenCalled()
+  })
+
+  it('随机到 0 时重取', () => {
+    const values = [0, 0, 42]
+    let index = 0
+    const getRandomValues = vi.fn((array: Uint32Array) => {
+      array[0] = values[index] ?? 42
+      index += 1
+      return array
+    })
+    vi.stubGlobal('crypto', { getRandomValues })
+
+    const { transport } = createTransport()
+    const { internals } = createTauriInternals({ transport, windowLabel: 'main' })
+
+    expect(internals.transformCallback(vi.fn())).toBe(42)
+    expect(getRandomValues).toHaveBeenCalledTimes(3)
+  })
+
+  it('crypto.getRandomValues 不可用时退回 per-page 种子 + 计数器', () => {
+    vi.stubGlobal('crypto', undefined)
+
+    const { transport } = createTransport()
+    const { internals } = createTauriInternals({ transport, windowLabel: 'main' })
+
+    const ids = new Set<number>()
+    for (let index = 0; index < 50; index += 1) {
+      const id = internals.transformCallback(vi.fn())
+      expect(id).toBeGreaterThan(0)
+      expect(id).toBeLessThanOrEqual(0xffffffff)
+      ids.add(id)
+    }
+    expect(ids.size).toBe(50)
+  })
+
+  it('兜底路径按 (seed ^ (++counter)) >>> 0 生成 id', () => {
+    const allocator = createCallbackIdAllocator({ random: () => null, seed: 0x1234 })
+    expect(allocator.next()).toBe((0x1234 ^ 1) >>> 0)
+    expect(allocator.next()).toBe((0x1234 ^ 2) >>> 0)
+    expect(allocator.next()).toBe((0x1234 ^ 3) >>> 0)
+  })
+
+  it('兜底路径不会给出 0', () => {
+    // seed = 1 时第一次 xor 出 0：必须继续加计数器，而不是把 0 发出去。
+    const allocator = createCallbackIdAllocator({ random: () => null, seed: 1 })
+    expect(allocator.next()).toBeGreaterThan(0)
+  })
+
+  it('兜底路径下不同种子的两个分配器给出不同序列', () => {
+    const pageA = createCallbackIdAllocator({ random: () => null, seed: 0x11111111 })
+    const pageB = createCallbackIdAllocator({ random: () => null, seed: 0x22222222 })
+
+    expect(pageA.next()).not.toBe(pageB.next())
+    expect([pageA.next(), pageA.next()]).not.toEqual([pageB.next(), pageB.next()])
+  })
+
+  it('兜底路径下不同页面的 id 序列不相同', async () => {
+    // 每个「页面」一份模块实例，模块初始化时各自生成随机种子。
+    const random = vi.spyOn(Math, 'random').mockReturnValueOnce(0.1).mockReturnValueOnce(0.9)
+
+    vi.resetModules()
+    const pageA = await import('../internals')
+    vi.resetModules()
+    const pageB = await import('../internals')
+    random.mockRestore()
+
+    const allocatorA = pageA.createCallbackIdAllocator({ random: () => null })
+    const allocatorB = pageB.createCallbackIdAllocator({ random: () => null })
+
+    const idsA = [allocatorA.next(), allocatorA.next(), allocatorA.next()]
+    const idsB = [allocatorB.next(), allocatorB.next(), allocatorB.next()]
+
+    expect(idsA).not.toEqual(idsB)
+    expect(idsA[0]).not.toBe(idsB[0])
+  })
+
+  it('callback id 可以放进 __CHANNEL__:<id> 形式的字符串里', () => {
+    const { transport } = createTransport()
+    const { internals } = createTauriInternals({ transport, windowLabel: 'main' })
+
+    const id = internals.transformCallback(vi.fn())
+    expect(`__CHANNEL__:${id}`).toMatch(/^__CHANNEL__:\d+$/)
   })
 })
 
