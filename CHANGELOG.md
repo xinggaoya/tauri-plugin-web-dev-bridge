@@ -19,9 +19,11 @@ v0.2 的主题是**加固**：把桥从一个「本地玩具」变成一个**有
 ### 新增
 
 - **鉴权**：
-  - 除 `GET /health` 与 `OPTIONS` 外，所有端点都要求 `X-Bridge-Token`；
+  - `Host`（挡 DNS rebinding）与 `Origin`（挡跨源网页）校验**默认生效**；
+  - 令牌（`X-Bridge-Token`）是**可选的第三层加强**，**默认不要求**——
+    用 `Builder::require_token(true)` 开启，开启后除 `GET /health` 与 `OPTIONS` 外
+    所有端点都要求 `X-Bridge-Token`；
   - 令牌是 32 字节 CSPRNG → 64 位小写十六进制，**每次启动重新生成**，**常量时间**比较；
-  - `Builder::require_token(bool)` 可关闭令牌校验（默认 `true`）；
   - 描述文件新增 `token` 字段。
 - **来源校验**：`Host` 头必须是 `127.0.0.1:{port}` / `localhost:{port}` / `[::1]:{port}`
   （挡 DNS rebinding），`Origin` 头必须匹配 `allow_origin`；
@@ -91,8 +93,11 @@ v0.2 的主题是**加固**：把桥从一个「本地玩具」变成一个**有
 
 ### 破坏性变更
 
-- **令牌默认必需**：v0.1.x 的 `curl` 用法（不带 `X-Bridge-Token`）会得到 `401`。
-  令牌在描述文件里，需从那里取：
+- **令牌校验默认关闭，可选开启**（`Builder::require_token(true)`）：
+  令牌是**可选的第三层加强**——默认**不**要求 `X-Bridge-Token`，
+  v0.1.x 的 `curl` 用法（不带令牌头）继续可用。
+  需要最强的一档时用 `Builder::require_token(true)` 开启，
+  此时 `curl` / 脚本**必须**带 `X-Bridge-Token`（令牌在描述文件里，需从那里取）：
 
   ```bash
   DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
@@ -101,7 +106,9 @@ v0.2 的主题是**加固**：把桥从一个「本地玩具」变成一个**有
   curl -H "X-Bridge-Token: $TOKEN" "$URL/health"
   ```
 
-  实在需要关掉校验时用 `Builder::require_token(false)`（**只在完全信任本机时**）。
+  另一条收紧路径（**零前端改动**，推荐的中间档）：
+  `Builder::allow_origin("http://localhost:5173")`——
+  恶意网页的 `Origin` 不匹配会被 `403 forbidden origin` 挡掉，而脚本照常可用。
 - **`start()` 返回类型变更**：`Result<Option<BridgeHandle>, BridgeError>`。
   旧写法 `start(app)?;` 仍能编译，但**拿不到端口与令牌**——需要它们请改成：
 
@@ -145,7 +152,8 @@ v0.2 的主题是**加固**：把桥从一个「本地玩具」变成一个**有
 - **客户端没有生命周期**：标签页关掉后，Rust 监听器会一直留着——
   现在空闲 300s 被清扫，且客户端总数上限为 64。
 - **桥没有任何鉴权**：任何本机进程都能调用应用的**全部命令**——
-  现在默认要求 `X-Bridge-Token`，并加上 `Host`（挡 DNS rebinding）与 `Origin` 校验。
+  现在加上 `Host`（挡 DNS rebinding）与 `Origin`（挡跨源网页）校验，
+  令牌校验则作为**可选的第三层**（`Builder::require_token(true)` 开启）。
 - **绑定失败时应用会带着一个死桥跑起来**：v0.1.x 在后台任务里绑定端口，
   失败只会写一条日志，应用照常启动而桥根本不存在——现在 `start()` **同步绑定**，
   绑定失败 / 描述文件写失败直接返回 `Err`。

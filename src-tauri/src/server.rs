@@ -873,6 +873,24 @@ mod tests {
         invoke_key: Option<String>,
         invoke_timeout: Duration,
     ) -> (u16, App<MockRuntime>, EventRegistry<MockRuntime>) {
+        let config = BridgeConfig {
+            allow_origin: allow_origin.to_string(),
+            require_token,
+            ..BridgeConfig::default()
+        };
+        start_server_with_config(config, options, invoke_key, invoke_timeout).await
+    }
+
+    /// 起一个桥，配置**完全由调用方给出**（不覆写任何字段）。
+    ///
+    /// 传 `BridgeConfig::default()` 时，`require_token` 用的是**默认值**——
+    /// 这样才能验证「默认配置下不带令牌的请求会被放行」。
+    async fn start_server_with_config(
+        config: BridgeConfig,
+        options: ServerOptions,
+        invoke_key: Option<String>,
+        invoke_timeout: Duration,
+    ) -> (u16, App<MockRuntime>, EventRegistry<MockRuntime>) {
         let app = mock_app();
         let events = EventRegistry::new(app.handle().clone());
         let context = BridgeContext {
@@ -884,11 +902,6 @@ mod tests {
             timeout: invoke_timeout,
             started_at: 1_733_700_000_000,
             app_id: "com.example.app".to_string(),
-        };
-        let config = BridgeConfig {
-            allow_origin: allow_origin.to_string(),
-            require_token,
-            ..BridgeConfig::default()
         };
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
@@ -1123,6 +1136,63 @@ mod tests {
         .await;
 
         assert_ne!(response.status, 401);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.json()["ok"], true);
+    }
+
+    /// `require_token = false` 时，**不带令牌**的 `POST /invoke` 必须真的跑起来
+    /// （HTTP 200 且 `ok: true`），而不只是「不是 401」。
+    #[tokio::test]
+    async fn invoke_without_token_succeeds_when_the_token_is_optional() {
+        let (port, _app, _events) = start_server_with(
+            false,
+            "*",
+            ServerOptions::default(),
+            Some(tauri::test::INVOKE_KEY.to_string()),
+            Duration::from_secs(5),
+        )
+        .await;
+        let response = send(
+            port,
+            &request(
+                port,
+                "POST",
+                "/invoke",
+                None,
+                Some("{\"cmd\":\"x\",\"args\":{}}"),
+            ),
+        )
+        .await;
+
+        assert_eq!(response.status, 200);
+        let body = response.json();
+        assert_eq!(body["ok"], true);
+        assert!(body.get("error").is_none());
+    }
+
+    /// **默认配置**下（`BridgeConfig::default()`，即 `require_token = false`）
+    /// 不带令牌的 `POST /invoke` 同样跑得通。
+    #[tokio::test]
+    async fn default_config_allows_invoke_without_a_token() {
+        let (port, _app, _events) = start_server_with_config(
+            BridgeConfig::default(),
+            ServerOptions::default(),
+            Some(tauri::test::INVOKE_KEY.to_string()),
+            Duration::from_secs(5),
+        )
+        .await;
+        let response = send(
+            port,
+            &request(
+                port,
+                "POST",
+                "/invoke",
+                None,
+                Some("{\"cmd\":\"x\",\"args\":{}}"),
+            ),
+        )
+        .await;
+
         assert_eq!(response.status, 200);
         assert_eq!(response.json()["ok"], true);
     }

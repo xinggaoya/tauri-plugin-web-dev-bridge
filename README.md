@@ -71,7 +71,8 @@ Tauri v2 把两个关键 API 做成了公开的：
 - **AI 自动化友好**：事件用**短轮询**而非长连接，自动化工具的 *networkidle* 判定能正常达成
   （实测 `agent-browser open` 从挂起 >300s 降到约 1.1s）。
 - **按标签页隔离**：每个浏览器上下文有独立的监听器与事件队列，多标签页互不串扰。
-- **带鉴权**：默认要求 `X-Bridge-Token`，令牌每次启动重新生成。
+- **可选鉴权**：默认**不**要求令牌（本地调试工具，便利性优先）；
+  需要时用 `Builder::require_token(true)` 开启，令牌每次启动重新生成。
 - **支持 Channel 与二进制**：Rust → 前端的 `Channel` 推送可用；二进制响应以 base64 信封透传。
 - **可 curl**：桥的 HTTP 接口是一等公民，命令行调试同样顺手。
 - **dev-only**：release 构建自动跳过；HTTP 服务只监听 `127.0.0.1`。
@@ -213,7 +214,7 @@ pnpm tauri dev      # 桌面应用 + vite dev server 一起起来
 | `descriptor_path(PathBuf)` | `<temp>/tauri-web-dev-bridge.json` | 描述文件路径（`WEB_DEV_BRIDGE_DESCRIPTOR` 优先级更高） |
 | `webview_label(String)` | `"main"` | 承载 IPC 的 webview 标签 |
 | `timeout(Duration)` | `30s` | 单次 IPC 调用超时 |
-| `require_token(bool)` | `true` | 是否要求携带鉴权令牌（**关掉有风险**，见 [安全模型](#安全模型)） |
+| `require_token(bool)` | `false` | 是否要求携带鉴权令牌（**默认关闭**；开启后 `curl` / 脚本必须带 `X-Bridge-Token`，见 [安全模型](#安全模型)） |
 
 所有配置都有对应的公开 getter：`config().port()` / `.enabled()` / `.allow_origin()` /
 `.descriptor_path()` / `.webview_label()` / `.timeout()` / `.require_token()`。
@@ -250,30 +251,46 @@ handle.dispose()     // 拆除 shim（主要用于测试）
 桥的接口本身也是一等公民，可以直接用 `curl` 调试。
 完整契约见 **[docs/protocol.md](./docs/protocol.md)**。
 
-**令牌在描述文件里**（每次启动重新生成，Unix 权限 `0600`，原子写，应用退出时删除）。
-因此 `curl` 要**先从描述文件取令牌**：
+**默认不需要令牌**（`Builder::require_token(true)` 才开启校验），
+所以 `curl` 直接调就行：
 
 ```bash
 # 描述文件路径（环境变量优先）
 DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 
-# 取地址与令牌
+# 取地址（端口可能是系统随机分配的）
 URL=$(jq -r .url "$DESC")
-TOKEN=$(jq -r .token "$DESC")
 
-# 健康检查（免令牌）
+# 健康检查（永远免令牌）
 curl "$URL/health"
 
 # 调用一个真实后端命令
 curl -X POST "$URL/invoke" \
   -H 'Content-Type: application/json' \
-  -H "X-Bridge-Token: $TOKEN" \
   -d '{"cmd":"db_get_app_config","args":{}}'
 
 # 拉取自游标之后的事件（短轮询，与浏览器侧同款）
-curl -H "X-Bridge-Token: $TOKEN" "$URL/events?client=my-client&since=0"
+curl "$URL/events?client=my-client&since=0"
 
 # 订阅事件流（SSE 辅助通道，主要给命令行调试用）
+curl -N "$URL/events/stream?client=my-client"
+```
+
+**开启令牌校验后**（`Builder::require_token(true)`），同一个接口必须带上 `X-Bridge-Token`，
+否则返回 `401 unauthorized`。令牌在描述文件里
+（每次启动重新生成，Unix 权限 `0600`，原子写，应用退出时删除）：
+
+```bash
+# 取地址与令牌
+URL=$(jq -r .url "$DESC")
+TOKEN=$(jq -r .token "$DESC")
+
+curl -X POST "$URL/invoke" \
+  -H 'Content-Type: application/json' \
+  -H "X-Bridge-Token: $TOKEN" \
+  -d '{"cmd":"db_get_app_config","args":{}}'
+
+curl -H "X-Bridge-Token: $TOKEN" "$URL/events?client=my-client&since=0"
 curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
 ```
 
@@ -282,13 +299,18 @@ curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
 > ```powershell
 > $desc = if ($env:WEB_DEV_BRIDGE_DESCRIPTOR) { $env:WEB_DEV_BRIDGE_DESCRIPTOR } else { Join-Path $env:TEMP "tauri-web-dev-bridge.json" }
 > $info = Get-Content $desc -Raw | ConvertFrom-Json
+> # 默认配置（不开令牌）：不需要请求头
+> Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post `
+>   -ContentType "application/json" -Body (@{ cmd = "db_get_app_config"; args = @{} } | ConvertTo-Json)
+> # 开启令牌校验后：必须带上这个头
 > $headers = @{ "X-Bridge-Token" = $info.token }
 > Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post -Headers $headers `
 >   -ContentType "application/json" -Body (@{ cmd = "db_get_app_config"; args = @{} } | ConvertTo-Json)
 > ```
 >
 > **没有 `jq` 时**（Windows 上很常见）可以用 Node 取：
-> `TOKEN=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token)" "$DESC")`。
+> `TOKEN=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token)" "$DESC")`
+> （默认配置下连令牌都不必取；需要时用它跑上面的「开启令牌后」示例）。
 
 `POST /invoke` 的响应信封：
 
@@ -388,13 +410,45 @@ SSE 通道（`GET /events/stream`）仍然保留，但只作为命令行调试�
 ## 安全模型
 
 桥只监听 `127.0.0.1`，但**本机上的任意网页**都能向它发请求
-（CORS 只能限制*读取*响应，不能限制*发送*请求）。因此桥自己做三层校验：
+（CORS 只能限制*读取*响应，不能限制*发送*请求）。因此桥**默认**做两层校验，
+令牌是**可选的第三层加强**：
 
-| 层 | 挡住什么 | 不匹配时 |
-| --- | --- | --- |
-| `Host` 头必须是 `127.0.0.1:{port}` / `localhost:{port}` / `[::1]:{port}` | **DNS rebinding**（恶意域名解析到 `127.0.0.1`，浏览器发出的 `Host` 是那个域名） | `403 forbidden host` |
-| `Origin` 头必须在允许列表内（默认 `*`） | 恶意网页直接发请求 | `403 forbidden origin` |
-| `X-Bridge-Token`（默认必需） | 本机上的**其它进程** | `401 unauthorized` |
+| 层 | 挡住什么 | 不匹配时 | 默认 |
+| --- | --- | --- | --- |
+| `Host` 头必须是 `127.0.0.1:{port}` / `localhost:{port}` / `[::1]:{port}` | **DNS rebinding**（恶意域名解析到 `127.0.0.1`，浏览器发出的 `Host` 是那个域名） | `403 forbidden host` | **总是生效** |
+| `Origin` 头必须在允许列表内（默认 `*`） | 跨源网页直接发请求 | `403 forbidden origin` | **总是生效** |
+| `X-Bridge-Token` | 本机上的**其它进程** | `401 unauthorized` | **默认关闭**（`Builder::require_token(true)` 开启） |
+
+### 默认关闭令牌的残余风险
+
+- **本机任意网页都可以调用应用命令**——而且是**真实副作用**（改配置、写数据库、
+  调内部 gRPC）：CORS 只挡「读」，不挡「发」；
+- 默认 `allow_origin = "*"` 时，跨源页面**还能读取** `/events` 的响应（真实事件流）；
+- `Host` / `Origin` 校验不受影响，**总是**生效。
+
+### 收紧鉴权：两档可选方案
+
+**档 A（推荐，零前端改动）——把来源收紧到 dev server：**
+
+```rust
+tauri_plugin_web_dev_bridge::Builder::new()
+    .allow_origin("http://localhost:5173")
+    .build()
+```
+
+恶意网页的 `Origin` 不匹配 → `403 forbidden origin`；
+而**前端零改动**（页面自己就是那个来源），**脚本照常可用**
+（不带 `Origin` 头的非浏览器客户端一律放行）。
+
+**档 B（最强）——把令牌打开：**
+
+```rust
+tauri_plugin_web_dev_bridge::Builder::new().require_token(true).build()
+```
+
+此时 `curl` / 脚本**必须**带 `X-Bridge-Token`，否则 `401 unauthorized`。
+取值方式见 [docs/protocol.md §9](./docs/protocol.md#9-用-curl-调试)
+（描述文件的 `token` 字段）。
 
 ### 令牌
 
@@ -413,22 +467,12 @@ SSE 通道（`GET /events/stream`）仍然保留，但只作为命令行调试�
 | 进程命令行 | **不会**出现——令牌只在描述文件里 |
 | 浏览器 / vite 中间件 | 发现路由会把描述文件**原样**转发给浏览器（含令牌）——这是设计如此（前端需要它），因此**不要**把 dev server 暴露到局域网 |
 
-### 关掉令牌校验
-
-```rust
-tauri_plugin_web_dev_bridge::Builder::new().require_token(false).build()
-```
-
-此时**任何能访问 `127.0.0.1:{port}` 的进程**（本机的其它用户、其它程序、
-以及任何能发 HTTP 请求的东西）都能调用应用的**全部命令**。
-`Host` / `Origin` 校验仍然生效，但它们挡不住本机进程。
-**只在完全信任本机环境时**（例如 CI 里的隔离容器）这么做。
-
 ### 其它已知边界
 
 - release 构建**默认关闭**，但 `Builder::enabled(true)` 会**强制打开**——
   别在生产包里这么写；
-- `/health` **免令牌**，且**不含任何密钥**（没有 `token` 字段）；
+- `/health` **免令牌**（无论是否开启令牌校验），且**不含任何密钥**（没有 `token` 字段）；
+- 令牌**防不住同用户**的本地进程（`0600` 的描述文件同用户可读）；
 - Channel 的转发事件名 `tauri-web-dev-bridge:channel-data` 是**应用级**事件，
   因此**能 `app.emit` 的代码可以伪造 Channel 消息**。
   本插件没有为此额外收紧——**浏览器侧本来就已经拥有调用应用全部命令的能力**，
@@ -441,7 +485,7 @@ tauri_plugin_web_dev_bridge::Builder::new().require_token(false).build()
 | 现象 | 原因与处理 |
 | --- | --- |
 | 浏览器控制台报 `未找到调试桥` | 桌面应用没启动。先跑 `pnpm tauri dev`，再刷新浏览器 |
-| `HTTP 401` | 令牌缺失或过期（桥重启过）。从描述文件重新取令牌；或检查 `installWebDevBridge({ token })` |
+| `HTTP 401` | **仅在 `require_token(true)` 时出现**：令牌缺失或过期（桥重启过）。从描述文件重新取令牌；或检查 `installWebDevBridge({ token })` |
 | `HTTP 403` | `Host` / `Origin` 不匹配。检查是否通过代理或非 loopback 地址访问 |
 | 桥返回 `webview \`main\` 不可用` | 应用窗口尚未创建；桥在应用 `setup` 之后才可用，稍等重试 |
 | 事件收不到 | 确认应用在 `emit` 该事件；内核未运行时不会有流量/连接类事件 |

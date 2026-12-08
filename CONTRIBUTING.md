@@ -109,7 +109,8 @@ CI 也会校验这一点。
 
 - 事件通道模型（当前是短轮询，改成 SSE / WebSocket 会影响自动化工具的 networkidle 判定）；
 - IPC 合成方式（当前依赖 `Webview::on_message` + `App::invoke_key`）；
-- 鉴权模型（当前是 `Host` + `Origin` + `X-Bridge-Token` 三层）；
+- 鉴权模型（当前默认两层：`Host` + `Origin`；`X-Bridge-Token` 是**可选的第三层**，
+  默认关闭、用 `Builder::require_token(true)` 开启）；
 - Channel 的转发通道（当前走核心事件插件的 `emit`）；
 - 桥的默认端口与描述文件位置；
 - 限额与超时常量。

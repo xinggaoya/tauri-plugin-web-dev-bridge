@@ -1,12 +1,14 @@
 # 故障排查
 
-> 本文里的 `curl` 示例都要**先从描述文件取令牌**（v0.2 起默认要求 `X-Bridge-Token`）。
+> 默认配置**不要求** `X-Bridge-Token`，所以本文里的 `curl` 示例直接可用。
+> 下面的示例**仍然**带上了这个头（多余的头会被服务端忽略），
+> 只有**开启令牌校验**（`Builder::require_token(true)`）时它才**必须**存在。
 > 取法见 [protocol.md §9](./protocol.md#9-用-curl-调试)。
 
 ```bash
 DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 URL=$(jq -r .url "$DESC")
-TOKEN=$(jq -r .token "$DESC")
+TOKEN=$(jq -r .token "$DESC")   # 仅开启令牌校验时需要
 ```
 
 ---
@@ -44,6 +46,9 @@ curl "$URL/health"
 
 ## HTTP 401（unauthorized）
 
+**这个状态码只在 `require_token(true)`（开启令牌校验）时出现**——
+默认配置下桥**不要求**令牌，永远不会返回 `401`。
+
 **现象**
 
 ```json
@@ -67,6 +72,25 @@ curl "$URL/health"
 ```bash
 curl -i -H "X-Bridge-Token: $TOKEN" "$URL/health"
 ```
+
+### 想要更严格怎么办？
+
+- **推荐的中间档（零前端改动）**：把来源收紧到 dev server——
+  恶意网页的 `Origin` 不匹配会被 `403 forbidden origin` 挡掉，
+  而前端与脚本（不带 `Origin` 头）**都照常可用**：
+
+  ```rust
+  tauri_plugin_web_dev_bridge::Builder::new()
+      .allow_origin("http://localhost:5173")
+      .build()
+  ```
+
+- **最强的一档**：把令牌打开——此后 `curl` / 脚本**必须**带 `X-Bridge-Token`
+  （取值见 [protocol.md §9](./protocol.md#9-用-curl-调试)）：
+
+  ```rust
+  tauri_plugin_web_dev_bridge::Builder::new().require_token(true).build()
+  ```
 
 ---
 

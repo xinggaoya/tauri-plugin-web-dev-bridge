@@ -31,16 +31,47 @@
 //! ## 安全模型
 //!
 //! 桥只监听 `127.0.0.1`，但**本机上的任意网页**都能向它发请求（CORS 只能限制*读取*
-//! 响应，不能限制*发送*请求）。因此桥自己做三层校验：
+//! 响应，不能限制*发送*请求）。因此桥**默认**做两层校验：
 //!
 //! 1. `Host` 头必须是 `127.0.0.1:{port}` / `localhost:{port}` / `[::1]:{port}`
 //!    （挡 DNS rebinding）；
-//! 2. `Origin` 头必须在允许列表内（挡恶意网页）；
-//! 3. 除 `GET /health` 与 `OPTIONS` 外必须带 `X-Bridge-Token`
-//!    （挡本机上的其它进程）。
+//! 2. `Origin` 头必须在允许列表内（挡跨源网页）。
+//!
+//! 令牌（`X-Bridge-Token`）是**可选的第三层加强**，**默认关闭**：
+//! 用 [`Builder::require_token`] 传 `true` 开启。开启后，除 `GET /health` 与 `OPTIONS` 外，
+//! 所有端点都必须带令牌，否则返回 `401 unauthorized`。
+//!
+//! ### 默认关闭令牌的残余风险
+//!
+//! - **本机任意网页都可以调用应用命令**——而且是**真实副作用**（改配置、写数据库、
+//!   调内部 gRPC）：CORS 只挡「读」，不挡「发」；
+//! - 默认 `allow_origin = "*"` 时，跨源页面**还能读取** `/events` 的响应（真实事件流）；
+//! - `Host` / `Origin` 校验**仍然总是生效**（`403 forbidden host` / `403 forbidden origin`）。
+//!
+//! ### 推荐的中间档：把来源收紧到 dev server
+//!
+//! ```rust,ignore
+//! tauri_plugin_web_dev_bridge::Builder::new()
+//!     .allow_origin("http://localhost:5173")
+//!     .build()
+//! ```
+//!
+//! 恶意网页的 `Origin` 不匹配 → `403 forbidden origin`；
+//! 而**前端零改动**（页面自己就是那个来源）、**脚本照常可用**
+//! （不带 `Origin` 头的非浏览器客户端一律放行）。
+//!
+//! ### 最强的一档：把令牌打开
+//!
+//! ```rust,ignore
+//! tauri_plugin_web_dev_bridge::Builder::new()
+//!     .require_token(true)
+//!     .build()
+//! ```
+//!
+//! 此时 `curl` / 脚本必须带 `X-Bridge-Token`，取值方式是描述文件
+//! （`<系统临时目录>/tauri-web-dev-bridge.json`）里的 `token` 字段。
 //!
 //! 令牌每次启动重新生成，写在描述文件里（Unix 权限 `0600`）。
-//! 调试时可以用 [`Builder::require_token`] 把它关掉——**只在完全信任的环境里这么做**。
 //!
 //! ## 用法
 //!
@@ -120,7 +151,7 @@ impl Default for BridgeConfig {
             descriptor_path: None,
             webview_label: "main".to_string(),
             timeout: DEFAULT_TIMEOUT,
-            require_token: true,
+            require_token: false,
         }
     }
 }
@@ -160,7 +191,7 @@ impl BridgeConfig {
         self.timeout
     }
 
-    /// 是否要求携带鉴权令牌（默认 `true`）。
+    /// 是否要求携带鉴权令牌（默认 `false`——令牌是**可选**的第三层加强）。
     pub fn require_token(&self) -> bool {
         self.require_token
     }
@@ -220,7 +251,7 @@ impl Builder {
     /// - 监听 `127.0.0.1` 的 `6222` 端口（被占用时退化为随机端口）；
     /// - 允许任意来源（服务仅本机可达的 dev 工具）；
     /// - 目标 webview 为 `main`；
-    /// - **要求携带鉴权令牌**。
+    /// - **不要求**携带鉴权令牌（令牌是可选的第三层加强，见 [`Builder::require_token`]）。
     pub fn new() -> Self {
         Self::default()
     }
@@ -263,10 +294,18 @@ impl Builder {
         self
     }
 
-    /// 设置是否要求携带鉴权令牌（默认 `true`）。
+    /// 设置是否要求携带鉴权令牌（默认 `false`）。
     ///
-    /// 关掉之后，任何能访问 `127.0.0.1:{port}` 的进程都能调用应用命令——
-    /// **只在完全信任本机环境时**（例如 CI 里的隔离容器）这么做。
+    /// 令牌是**可选的第三层加强**——默认**不**要求：这是本地开发调试工具，
+    /// 便利性优先。开启（传 `true`）后，除 `GET /health` 与 `OPTIONS` 外，
+    /// 所有端点都必须带 `X-Bridge-Token`，否则返回 `401 unauthorized`——
+    /// `curl` / 脚本**也一样**（不能只让前端带）。
+    /// 令牌在**描述文件**（`<系统临时目录>/tauri-web-dev-bridge.json`）的 `token` 字段里，
+    /// 每次启动重新生成。
+    ///
+    /// 代价：脚本每次都要多带一个头，而且令牌会随应用重启而失效。
+    /// 更划算的中间档是 [`Builder::allow_origin`]：把来源收紧到 dev server，
+    /// 恶意网页被 `403 forbidden origin` 挡掉，而前端与脚本**都零改动**。
     pub fn require_token(mut self, require_token: bool) -> Self {
         self.config.require_token = require_token;
         self
@@ -454,6 +493,8 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
     }
 
     let state = state.expect("已确认插件已注册");
+    // `config` 稍后会被移进后台任务（`server::run`），因此先把要用到的字段取出来。
+    let require_token = config.require_token;
     let handle = state.app.clone();
     let app_id = resolve_app_id(
         app.config().identifier.clone(),
@@ -572,6 +613,14 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
 
     log::info!("[web-dev-bridge] 已启动 → {url}（POST /invoke、GET /events、GET /health）");
     log::info!("[web-dev-bridge] 描述文件: {}", descriptor_path.display());
+    if !require_token {
+        // 默认不开令牌时必须说清残余风险与两条收紧路径。
+        // **绝不**把令牌本身写进日志。
+        log::warn!(
+            "[web-dev-bridge] 未启用鉴权令牌：本机任意网页均可调用应用命令（真实副作用）。\
+             如需收紧，请设置 Builder::allow_origin(\"<dev server 来源>\") 或 Builder::require_token(true)"
+        );
+    }
 
     Ok(Some(bridge_handle))
 }
@@ -634,7 +683,7 @@ mod tests {
             .descriptor_path(PathBuf::from("/tmp/bridge.json"))
             .webview_label("dev")
             .timeout(Duration::from_secs(5))
-            .require_token(false)
+            .require_token(true)
             .build()
             .config()
             .clone();
@@ -648,13 +697,27 @@ mod tests {
         );
         assert_eq!(config.webview_label(), "dev");
         assert_eq!(config.timeout(), Duration::from_secs(5));
-        assert!(!config.require_token());
+        assert!(config.require_token());
     }
 
+    /// 令牌校验**默认关闭**——它是可选的第三层加强，不是默认必需项。
     #[test]
-    fn token_is_required_by_default() {
-        assert!(BridgeConfig::default().require_token());
-        assert!(Builder::new().build().config().require_token());
+    fn token_is_optional_by_default() {
+        assert!(
+            !BridgeConfig::default().require_token(),
+            "默认配置必须不要求令牌"
+        );
+        assert!(
+            !Builder::new().build().config().require_token(),
+            "默认构建器必须不要求令牌"
+        );
+    }
+
+    /// 需要更强防护时，用 `Builder::require_token(true)` 显式开启。
+    #[test]
+    fn require_token_can_be_enabled_explicitly() {
+        let config = Builder::new().require_token(true).build().config().clone();
+        assert!(config.require_token());
     }
 
     #[test]

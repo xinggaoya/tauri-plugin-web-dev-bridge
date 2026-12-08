@@ -69,7 +69,8 @@ through the same command dispatch, ACL checks and error handling.
 - **Automation friendly** — events use **short polling** instead of a long-lived connection, so
   *networkidle* detection works (`agent-browser open` went from hanging >300s to ~1.1s).
 - **Per-tab isolation** — each browser context gets its own listeners and event queue.
-- **Authenticated** — `X-Bridge-Token` is required by default; the token is regenerated on every start.
+- **Optional auth** — no token is required by default (a local debug tool puts convenience first);
+  turn it on with `Builder::require_token(true)`; the token is regenerated on every start.
 - **Channel & binary** — Rust → frontend `Channel` push works; binary responses travel as a base64 envelope.
 - **curl-friendly** — the bridge's HTTP API is a first-class interface.
 - **dev-only** — skipped in release builds; the HTTP server only listens on `127.0.0.1`.
@@ -175,7 +176,7 @@ Then open the Vite dev server URL (e.g. `http://localhost:6221`) in a **regular 
 | `descriptor_path(PathBuf)` | `<temp>/tauri-web-dev-bridge.json` | Descriptor path (`WEB_DEV_BRIDGE_DESCRIPTOR` wins) |
 | `webview_label(String)` | `"main"` | Webview label that carries the IPC |
 | `timeout(Duration)` | `30s` | Per-call IPC timeout |
-| `require_token(bool)` | `true` | Require the auth token (**turning it off is risky**) |
+| `require_token(bool)` | `false` | Require the auth token (**off by default**; when on, `curl` / scripts must send `X-Bridge-Token`) |
 
 ### Frontend: `installWebDevBridge(options?)`
 
@@ -196,17 +197,32 @@ Then open the Vite dev server URL (e.g. `http://localhost:6221`) in a **regular 
 
 ## HTTP API
 
-The token lives in the **descriptor file** (regenerated on every start, mode `0600` on Unix,
-written atomically, removed when the app exits). So `curl` must **fetch the token first**:
+**No token is required by default** (`Builder::require_token(true)` turns the check on),
+so `curl` works out of the box:
 
 ```bash
 # Descriptor path (env var wins)
-DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
+DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json"
 
+URL=$(jq -r .url "$DESC")
+
+curl "$URL/health"                       # health check (always token-free)
+curl -X POST "$URL/invoke" \
+  -H 'Content-Type: application/json' \
+  -d '{"cmd":"db_get_app_config","args":{}}'
+curl "$URL/events?client=my-client&since=0"
+curl -N "$URL/events/stream?client=my-client"
+```
+
+**With the token check enabled** (`Builder::require_token(true)`), every call must carry
+`X-Bridge-Token`, otherwise the bridge answers `401 unauthorized`. The token lives in the
+**descriptor file** (regenerated on every start, mode `0600` on Unix, written atomically,
+removed when the app exits):
+
+```bash
 URL=$(jq -r .url "$DESC")
 TOKEN=$(jq -r .token "$DESC")
 
-curl "$URL/health"                       # health check (token-free)
 curl -X POST "$URL/invoke" \
   -H 'Content-Type: application/json' \
   -H "X-Bridge-Token: $TOKEN" \
@@ -220,6 +236,10 @@ curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
 ```powershell
 $desc = if ($env:WEB_DEV_BRIDGE_DESCRIPTOR) { $env:WEB_DEV_BRIDGE_DESCRIPTOR } else { Join-Path $env:TEMP "tauri-web-dev-bridge.json" }
 $info = Get-Content $desc -Raw | ConvertFrom-Json
+# Default config (token check off): no headers needed
+Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post `
+  -ContentType "application/json" -Body (@{ cmd = "db_get_app_config"; args = @{} } | ConvertTo-Json)
+# With the token check on: this header is mandatory
 $headers = @{ "X-Bridge-Token" = $info.token }
 Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post -Headers $headers `
   -ContentType "application/json" -Body (@{ cmd = "db_get_app_config"; args = @{} } | ConvertTo-Json)
@@ -230,6 +250,9 @@ Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post -Headers $headers `
 ```bash
 TOKEN=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token)" "$DESC")
 ```
+
+(The default config does not even need the token; the command above is for the
+"token check enabled" variant.)
 
 The `/invoke` response envelope:
 
@@ -289,26 +312,56 @@ Client lifecycle: `clientId` must match `^[A-Za-z0-9_.-]{1,64}$`; at most **64**
 ## Security model
 
 The bridge only listens on `127.0.0.1`, but **any web page on the machine** can send it requests
-(CORS limits *reading* a response, not *sending* one). Three checks guard it:
+(CORS limits *reading* a response, not *sending* one). **Two** checks guard it by default; the
+token is an **optional third layer**:
 
-| Layer | Stops | On mismatch |
-| --- | --- | --- |
-| `Host` must be `127.0.0.1:{port}` / `localhost:{port}` / `[::1]:{port}` | **DNS rebinding** | `403 forbidden host` |
-| `Origin` must be in the allow list (default `*`) | malicious pages | `403 forbidden origin` |
-| `X-Bridge-Token` (required by default) | **other processes on the machine** | `401 unauthorized` |
+| Layer | Stops | On mismatch | Default |
+| --- | --- | --- | --- |
+| `Host` must be `127.0.0.1:{port}` / `localhost:{port}` / `[::1]:{port}` | **DNS rebinding** | `403 forbidden host` | **always on** |
+| `Origin` must be in the allow list (default `*`) | cross-origin pages | `403 forbidden origin` | **always on** |
+| `X-Bridge-Token` | **other processes on the machine** | `401 unauthorized` | **off** (`Builder::require_token(true)` turns it on) |
+
+### Residual risk with the token off
+
+- **Any web page on the machine can call your app's commands** — with **real side effects**
+  (writing config, touching the database, calling internal gRPC): CORS stops *reading*, not *sending*;
+- with the default `allow_origin = "*"`, a cross-origin page can also **read** the `/events`
+  response (the real event stream);
+- the `Host` / `Origin` checks are unaffected — they **always** apply.
+
+### Two ways to tighten it
+
+**Tier A (recommended, zero front-end changes) — pin the origin to your dev server:**
+
+```rust
+tauri_plugin_web_dev_bridge::Builder::new()
+    .allow_origin("http://localhost:5173")
+    .build()
+```
+
+A malicious page's `Origin` does not match → `403 forbidden origin`; the **front end needs no
+change** (the page *is* that origin) and **scripts keep working** (non-browser clients send no
+`Origin` header and are always allowed).
+
+**Tier B (strongest) — turn the token on:**
+
+```rust
+tauri_plugin_web_dev_bridge::Builder::new().require_token(true).build()
+```
+
+`curl` / scripts **must** then send `X-Bridge-Token`, otherwise the bridge answers
+`401 unauthorized`. See [docs/protocol.md §9](./docs/protocol.md#9-用-curl-调试) for how to read
+the token (the descriptor file's `token` field).
 
 The token is 32 CSPRNG bytes rendered as 64 lowercase hex chars, regenerated on every start and
 compared in constant time. It lives in the descriptor file (mode `0600` on Unix, written
 atomically, deleted on exit) and `BridgeHandle`'s `Debug` redacts it.
 
-> `Builder::require_token(false)` skips the token check — then **any process able to reach
-> `127.0.0.1:{port}`** can call every command of your app. Only do that in a fully trusted
-> environment (e.g. an isolated CI container).
-
 Also note: release builds are off by default, but `Builder::enabled(true)` **turns the bridge on**;
-and the Channel forwarding event name is an app-level event, so code that can `app.emit` can forge
-Channel messages — the browser already has full command access, so this does not widen the
-attack surface.
+the token does **not** stop other processes running as the **same user** (they can read the
+`0600` descriptor file); and the Channel forwarding event name is an app-level event, so code
+that can `app.emit` can forge Channel messages — the browser already has full command access,
+so this does not widen the attack surface.
 
 More details in **[SECURITY.md](./SECURITY.md)**.
 

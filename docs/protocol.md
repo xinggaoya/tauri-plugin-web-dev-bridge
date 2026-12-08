@@ -25,11 +25,15 @@
 | 生命周期 | **每次启动重新生成**；桥重启后旧令牌立刻失效 | `src-tauri/src/lib.rs` 的 `start()` |
 | 比较方式 | 常量时间（逐字节 XOR 累加） | `src-tauri/src/auth.rs` 的 `token_matches` |
 
-除 `GET /health` 与 `OPTIONS` 外，**所有**端点都必须带 `X-Bridge-Token`；
+**令牌校验默认关闭**：`Builder::require_token(true)` 开启后，
+除 `GET /health` 与 `OPTIONS` 外**所有**端点都必须带 `X-Bridge-Token`；
 缺失或不匹配 → `401 {"ok":false,"error":"unauthorized"}`。
 
-`Builder::require_token(false)` 会**跳过令牌校验**（`Host` / `Origin` 校验仍然生效）。
-此时任何能访问 `127.0.0.1:{port}` 的进程都能调用应用的全部命令——见 [SECURITY.md](../SECURITY.md)。
+默认**不**开启令牌时，服务端**忽略** `X-Bridge-Token` 请求头（带上也无妨），
+`Host` / `Origin` 校验**仍然总是生效**；
+但也因此，**任何**能访问 `127.0.0.1:{port}` 的进程与网页都能调用应用的全部命令。
+两条收紧路径见 [SECURITY.md](../SECURITY.md)
+（`Builder::allow_origin(...)` 或 `Builder::require_token(true)`）。
 
 ### 1.3 描述文件
 
@@ -100,10 +104,12 @@
 | 方法 | 路径 | 令牌 | 成功 | 说明 |
 | --- | --- | --- | --- | --- |
 | `GET` | `/health` | **免** | `200` | 桥的基本信息，**不含任何密钥** |
-| `POST` | `/invoke` | 必需 | `200` | 执行一条真实的 Tauri 命令 |
-| `GET` | `/events?client=<id>&since=<cursor>` | 必需 | `200` | 短轮询拉事件 |
-| `GET` | `/events/stream?client=<id>` | 必需 | `200` | SSE 事件流（辅助通道） |
+| `POST` | `/invoke` | 默认免；开启令牌校验时必需 | `200` | 执行一条真实的 Tauri 命令 |
+| `GET` | `/events?client=<id>&since=<cursor>` | 默认免；开启令牌校验时必需 | `200` | 短轮询拉事件 |
+| `GET` | `/events/stream?client=<id>` | 默认免；开启令牌校验时必需 | `200` | SSE 事件流（辅助通道） |
 | `OPTIONS` | 任意 | 免 | `204` | CORS 预检 |
+
+> 「令牌」列说的是 `X-Bridge-Token`：**默认不要求**（`Builder::require_token(true)` 才要求）。
 
 未知路径 → `404`；已知路径但方法不对 → `405`。
 
@@ -556,7 +562,7 @@ Rust 侧还有一层**兜底校验**：
 | `200` | 请求成功 | 端点各自的 JSON |
 | `204` | CORS 预检 | 无响应体 |
 | `400` | 载荷非法（`args`/`argsBase64` 冲突或缺失、非法 `clientId`、非法 `since`、非法透传请求头、请求体不是合法 JSON、缺 `cmd`） | `{"ok":false,"error":"..."}` |
-| `401` | 缺少或错误的 `X-Bridge-Token` | `{"ok":false,"error":"unauthorized"}` |
+| `401` | **仅在 `require_token(true)` 时**：缺少或错误的 `X-Bridge-Token` | `{"ok":false,"error":"unauthorized"}` |
 | `403` | `Host` 不匹配 / `Origin` 不匹配 | `{"ok":false,"error":"forbidden host"}` / `{"ok":false,"error":"forbidden origin"}` |
 | `404` | 未知路由 | `{"ok":false,"error":"unknown route"}` |
 | `405` | 已知路径、方法不对 | `{"ok":false,"error":"method not allowed"}` |
@@ -658,7 +664,8 @@ v0.2 的写法：
 
 ## 9. 用 `curl` 调试
 
-令牌在**描述文件**里，不在命令行上。**先取令牌，再调接口**。
+**默认配置（`require_token(false)`）不需要令牌**——直接调就行。
+令牌在**描述文件**里，不在命令行上；**只有开启令牌校验时**才需要先取令牌。
 
 ### 9.1 macOS / Linux / Git Bash
 
@@ -666,24 +673,38 @@ v0.2 的写法：
 # 描述文件路径（环境变量优先）
 DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 
-# 取端口、地址与令牌
+# 取端口与地址
 PORT=$(jq -r .port "$DESC")
 URL=$(jq -r .url "$DESC")
-TOKEN=$(jq -r .token "$DESC")
 
-# 探活（免令牌）
+# 探活（永远免令牌）
 curl "$URL/health"
 
 # 调用一个真实后端命令
 curl -X POST "$URL/invoke" \
   -H "Content-Type: application/json" \
-  -H "X-Bridge-Token: $TOKEN" \
   -d '{"cmd":"db_get_app_config","args":{}}'
 
 # 拉取事件（短轮询）
-curl -H "X-Bridge-Token: $TOKEN" "$URL/events?client=my-client&since=0"
+curl "$URL/events?client=my-client&since=0"
 
 # 订阅事件流（SSE，辅助通道）
+curl -N "$URL/events/stream?client=my-client"
+```
+
+**开启令牌校验后**（`Builder::require_token(true)`），上面每一条都要多带一个头，
+否则返回 `401 {"ok":false,"error":"unauthorized"}`：
+
+```bash
+# 令牌在描述文件里
+TOKEN=$(jq -r .token "$DESC")
+
+curl -X POST "$URL/invoke" \
+  -H "Content-Type: application/json" \
+  -H "X-Bridge-Token: $TOKEN" \
+  -d '{"cmd":"db_get_app_config","args":{}}'
+
+curl -H "X-Bridge-Token: $TOKEN" "$URL/events?client=my-client&since=0"
 curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
 ```
 
@@ -701,6 +722,7 @@ curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
 > `$TMPDIR` → `$TEMP` → `/tmp` 的顺序依次回退，三个平台都能取到文件。
 > 直接写死路径也可以（按平台选一个）：`$TMPDIR/…`（macOS）、
 > `$TEMP/…`（Windows Git Bash）、`/tmp/…`（Linux）。
+> （默认配置下连令牌都不必取；上面的命令是给「开启令牌校验」用的。）
 
 ### 9.2 PowerShell
 
@@ -711,13 +733,16 @@ $desc = if ($env:WEB_DEV_BRIDGE_DESCRIPTOR) {
   Join-Path $env:TEMP "tauri-web-dev-bridge.json"
 }
 
-$info  = Get-Content $desc -Raw | ConvertFrom-Json
-$headers = @{ "X-Bridge-Token" = $info.token }
+$info = Get-Content $desc -Raw | ConvertFrom-Json
 
-# 探活（免令牌）
+# 默认配置：不需要请求头
 Invoke-RestMethod -Uri "$($info.url)/health"
+Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post `
+  -ContentType "application/json" `
+  -Body (@{ cmd = "db_get_app_config"; args = @{} } | ConvertTo-Json -Depth 10)
 
-# 调用命令
+# 开启令牌校验后：必须带上这个头
+$headers = @{ "X-Bridge-Token" = $info.token }
 Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post -Headers $headers `
   -ContentType "application/json" `
   -Body (@{ cmd = "db_get_app_config"; args = @{} } | ConvertTo-Json -Depth 10)
@@ -729,7 +754,7 @@ Invoke-RestMethod -Uri "$($info.url)/invoke" -Method Post -Headers $headers `
 
 | 行为 | 语义 |
 | --- | --- |
-| 令牌 | `options.token` 优先于描述文件里的 `token`；都没有则不带令牌头（→ `401`） |
+| 令牌 | `options.token` 优先于描述文件里的 `token`；都没有则不带令牌头（默认**不**要求令牌；开启令牌校验时才会 `401`） |
 | 探活 | 校验 `bridge === "tauri-plugin-web-dev-bridge"`；已知描述文件的 `app` 时还必须相等 |
 | 显式 `port` | 探测失败**直接返回 null**，**不**回退到发现路由或默认端口 |
 | 桥重启 | `fetch` 抛错 / `401` / `403` → 丢掉缓存的描述信息，重新发现一次后重试一次 |

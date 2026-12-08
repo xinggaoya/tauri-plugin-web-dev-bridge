@@ -28,7 +28,9 @@ export declare const CLIENT_ID_STORAGE_KEY = "__tauri_web_dev_bridge_client_id__
 /**
  * 鉴权令牌头。
  *
- * 除 `/health` 与 `OPTIONS` 外，桥的所有端点都要求带上它，否则返回 `401`。
+ * 桥**默认不要求**令牌（`Builder::require_token(true)` 才开启校验）。
+ * 前端在**有**令牌时带上它（描述文件里的，或调用方显式传入的）——
+ * 服务端默认忽略这个头，因此日后开启令牌校验时前端**无需改动**。
  */
 export declare const BRIDGE_TOKEN_HEADER = "X-Bridge-Token";
 /** Channel 桥接使用的事件名（payload 形状见协议契约）。 */

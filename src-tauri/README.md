@@ -28,11 +28,33 @@ tauri::Builder::default()
 
 ## 鉴权
 
-v0.2 起，桥**默认要求** `X-Bridge-Token`（除 `GET /health` 与 `OPTIONS` 外）。
-令牌每次启动重新生成，写在描述文件 `<temp>/tauri-web-dev-bridge.json` 里
-（Unix 权限 `0600`，原子写，应用退出时删除）。
+桥**默认**做两层校验：`Host`（挡 DNS rebinding）与 `Origin`（挡跨源网页），
+两者**总是生效**（不匹配 → `403 forbidden host` / `403 forbidden origin`）。
 
-用 `curl` 调试时**先从描述文件取令牌**：
+令牌（`X-Bridge-Token`）是**可选的第三层加强**，**默认不要求**——
+这是本地开发调试工具，便利性优先。
+
+用 `curl` 调试时**不需要**令牌：
+
+```bash
+DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
+URL=$(jq -r .url "$DESC")
+curl "$URL/health"
+```
+
+**推荐的中间档**（零前端改动）——把来源收紧到 dev server，
+恶意网页被 `403 forbidden origin` 挡掉，脚本照常可用：
+
+```rust
+tauri_plugin_web_dev_bridge::Builder::new()
+    .allow_origin("http://localhost:5173")
+    .build()
+```
+
+**最强的一档**——用 `Builder::require_token(true)` 开启令牌校验：
+此后除 `GET /health` 与 `OPTIONS` 外所有端点都必须带 `X-Bridge-Token`，
+否则 `401 unauthorized`。令牌每次启动重新生成，写在描述文件
+`<temp>/tauri-web-dev-bridge.json` 里（Unix 权限 `0600`，原子写，应用退出时删除）：
 
 ```bash
 DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
@@ -41,8 +63,8 @@ TOKEN=$(jq -r .token "$DESC")
 curl -H "X-Bridge-Token: $TOKEN" "$URL/health"
 ```
 
-紧急情况下可用 `Builder::require_token(false)` 关掉令牌校验——
-但那时**任何能访问 `127.0.0.1:{port}` 的进程**都能调用应用的全部命令。
+> ⚠️ 默认**不开**令牌意味着**本机任意网页均可调用应用命令**（真实副作用）。
+> 桥启动时会打一条 `log::warn!` 提醒这一点，并给出上面两条收紧路径。
 
 ## 协议契约
 
