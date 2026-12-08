@@ -188,14 +188,14 @@ struct ListenerRef {
     refcount: u32,
 }
 
-/// 上一次投递的标记，用来识别「同一次 emit 的重复投递」。
+/// 一次投递的标记，用来识别「同一次 emit 的重复投递」。
 struct DeliveryMark {
     /// 事件名。
     name: String,
-    /// 持有上一次投递的 `Event`——**只为延长 payload 的生命周期**。
+    /// 持有这次投递的 `Event`——**只为延长 payload 的生命周期**。
     ///
     /// tauri 在一次 emit 里给所有监听器派发**同一个** `Arc<str>`；
-    /// 只要还持有它，下一次 emit 的 payload 就不可能复用同一块内存，
+    /// 只要还持有它，后续 emit 的 payload 就不可能复用同一块内存，
     /// 于是「payload 首地址相同」就等价于「来自同一次 emit」。
     _event: Event,
     /// payload 的首地址。
@@ -203,6 +203,35 @@ struct DeliveryMark {
     /// payload 长度（额外保险）。
     payload_len: usize,
 }
+
+/// 去重标记的容量上限（保留最近若干次投递）。
+///
+/// ## 为什么不能只记住「上一次」
+///
+/// 一次 emit 会命中同一条订阅展开出的**多个** Rust 监听器（`Any` 展开成
+/// 每个窗口 3 个目标），这些投递是**连续**的，只记住最后一条就能判重。
+/// 但两次 emit **交错**时就不行了：
+///
+/// ```text
+/// A1(tick, P1) → B1(data, P2) → A2(tick, P1)
+/// ```
+///
+/// `A1` 记下的标记被 `B1` 覆盖，`A2` 判重失败 → 同一条 `tick` 入队两次，
+/// 浏览器侧的回调被调用两次。因此这里保留**最近若干条**标记，
+/// 判重时查「集合里是否存在」而不是「只看最后一条」。
+///
+/// ## 上限怎么取
+///
+/// 交错窗口的上限取决于「同一次 emit 里有多少个投递被别的 emit 插进来」，
+/// 实际就是单个客户端在一次 emit 中命中的监听器数量（`Any` 展开成
+/// 每个窗口 3 个目标）。取 16 足以覆盖常见规模（十几个窗口以内），
+/// 同时把常驻引用控制住——每条标记持有一个 `Arc<str>`（payload），
+/// 16 条就是最多 16 个 payload 留在内存里。
+///
+/// 淘汰策略是 **FIFO**：超过上限就丢最老的一条。丢掉的标记对应的 payload
+/// 内存可能被后续 emit 复用，但那条标记已经不在集合里，
+/// 因此不会造成误判（只会让那次投递不再被去重，即宁可多入队一次也不漏事件）。
+const DELIVERY_MARK_CAPACITY: usize = 16;
 
 /// 单个客户端的状态。
 struct ClientState {
@@ -220,8 +249,11 @@ struct ClientState {
     subscriptions: HashMap<u32, Subscription>,
     /// (事件名, Rust 监听目标) → 监听器引用计数。
     listeners: HashMap<(String, EventTarget), ListenerRef>,
-    /// 上一次投递的标记（去重用）。
-    last_delivery: Option<DeliveryMark>,
+    /// 最近若干次投递的标记（去重用）。
+    ///
+    /// 容量上限见 [`DELIVERY_MARK_CAPACITY`]：只记住最后一条会让**交错**的
+    /// 两次 emit 把同一条事件入队两次。
+    delivery_marks: VecDeque<DeliveryMark>,
 }
 
 impl ClientState {
@@ -234,7 +266,7 @@ impl ClientState {
             mode: None,
             subscriptions: HashMap::new(),
             listeners: HashMap::new(),
-            last_delivery: None,
+            delivery_marks: VecDeque::new(),
         }
     }
 
@@ -304,6 +336,10 @@ impl Delivery {
     /// 同一次 emit 可能触发同一客户端的**多个** Rust 监听器
     /// （`Any` / `AnyLabel` 展开、或同名事件订阅了不同目标），此时只入队一次，
     /// 否则浏览器侧会收到重复事件。
+    ///
+    /// 判重看的是**最近若干次**投递的标记集合，而不是只看最后一次：
+    /// 两次 emit 交错时（A1 → B1 → A2），只看最后一次会让 A2 判重失败。
+    /// 详见 [`DELIVERY_MARK_CAPACITY`]。
     fn deliver(&self, client_id: &str, name: &str, event: Event) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(client) = state.clients.get_mut(client_id) else {
@@ -313,24 +349,25 @@ impl Delivery {
 
         let payload_ptr = event.payload().as_ptr() as usize;
         let payload_len = event.payload().len();
-        if let Some(mark) = &client.last_delivery {
-            if mark.name == name
-                && mark.payload_ptr == payload_ptr
-                && mark.payload_len == payload_len
-            {
-                // 同一次 emit 的重复投递。
-                return;
-            }
+        if client.delivery_marks.iter().any(|mark| {
+            mark.name == name && mark.payload_ptr == payload_ptr && mark.payload_len == payload_len
+        }) {
+            // 同一次 emit 的重复投递（命中了多个展开目标）。
+            return;
         }
 
         // 先记下标记再入队：持有 `Event` 才能保证 payload 的内存不被回收，
         // 从而让「首地址相同」可靠地等价于「同一次 emit」。
-        client.last_delivery = Some(DeliveryMark {
+        client.delivery_marks.push_back(DeliveryMark {
             name: name.to_string(),
             _event: event.clone(),
             payload_ptr,
             payload_len,
         });
+        // 超出容量时丢最老的一条（FIFO）。
+        while client.delivery_marks.len() > DELIVERY_MARK_CAPACITY {
+            client.delivery_marks.pop_front();
+        }
 
         let payload = serde_json::from_str::<serde_json::Value>(event.payload())
             .unwrap_or(serde_json::Value::Null);
@@ -467,8 +504,16 @@ impl<R: Runtime> EventRegistry<R> {
         let client = self.ensure_client(&mut state, client_id, now);
 
         // 先把监听器注册好，再改引用计数：注册失败时只需撤销本次新建的监听器。
+        //
+        // `registered` 里混了两种来源：
+        // - **本次新建**的监听器（`newly_registered`）；
+        // - **此前已存在**（同一客户端的其它订阅已注册过同一 `(事件名, 目标)`，这里复用其 id）。
+        // 失败回滚时**只能**撤销本次新建的那一批——撤销复用来的监听器会让
+        // 别的订阅静默失效，而 `client.listeners` 里的引用计数却还在，
+        // 桥侧与 tauri 侧状态不一致。
         let mut registered: Vec<((String, EventTarget), u32)> =
             Vec::with_capacity(listener_targets.len());
+        let mut newly_registered: Vec<u32> = Vec::new();
         for listener_target in &listener_targets {
             let key = (name.to_string(), listener_target.clone());
             let rust_event_id = match client.listeners.get(&key) {
@@ -480,10 +525,13 @@ impl<R: Runtime> EventRegistry<R> {
                     listener_target,
                     client_id,
                 ) {
-                    Ok(rust_event_id) => rust_event_id,
+                    Ok(rust_event_id) => {
+                        newly_registered.push(rust_event_id);
+                        rust_event_id
+                    }
                     Err(error) => {
-                        // 撤销本次已注册的监听器，避免泄漏。
-                        for (_, rust_event_id) in &registered {
+                        // 撤销本次**新建**的监听器，避免泄漏；复用的不动。
+                        for rust_event_id in &newly_registered {
                             self.app.unlisten(*rust_event_id);
                         }
                         return Err(error);
@@ -495,7 +543,7 @@ impl<R: Runtime> EventRegistry<R> {
 
         for (key, rust_event_id) in &registered {
             match client.listeners.get_mut(key) {
-                Some(entry) => entry.refcount += 1,
+                Some(entry) => entry.refcount = entry.refcount.saturating_add(1),
                 None => {
                     client.listeners.insert(
                         key.clone(),
@@ -555,6 +603,11 @@ impl<R: Runtime> EventRegistry<R> {
     /// 取走某客户端自 `since` 之后的事件。
     ///
     /// 客户端正处于 SSE 流模式时返回错误（协议契约：互斥，HTTP 侧映射为 409）。
+    ///
+    /// 注意：轮询过一次后该客户端的取数模式会被**永久**置为 `Poll`
+    /// （不会被 [`Self::release_stream`] 改回去）——这是**有意的互斥语义**：
+    /// 一个客户端要么走短轮询、要么走 SSE，不能两者兼用，
+    /// 否则同一批事件会被两条通道重复消费。协议文档会写明这一点。
     pub(crate) fn poll(&self, client_id: &str, since: u64) -> Result<PollOutcome, String> {
         Self::validate_client_id(client_id)?;
 
@@ -601,6 +654,10 @@ impl<R: Runtime> EventRegistry<R> {
     }
 
     /// 释放 SSE 流。
+    ///
+    /// 只把 `Stream` 模式清回 `None`；已经 `poll` 过（模式为 `Poll`）的客户端不受影响。
+    /// 这是与 [`Self::poll`] 对称的**有意**行为：poll 过一次的客户端不能再 claim SSE，
+    /// 也就是「poll 过一次的 client 不能再 claim SSE」——互斥语义，协议文档会写明。
     pub(crate) fn release_stream(&self, client_id: &str) {
         let mut state = self.lock();
         let Some(client) = state.clients.get_mut(client_id) else {
@@ -722,16 +779,30 @@ impl<R: Runtime> EventRegistry<R> {
     /// 收到后重新扫描 `webview_windows()`，为所有 `Any` 订阅补齐缺失标签的监听器——
     /// 否则订阅之后新建的窗口/视图上的事件会漏掉。
     ///
+    /// 创建事件的负载里带着**新实例的 label**（`{"label":"main"}`），
+    /// 桥用它判断「该 label 的旧实例已经被换掉了」：tauri 在窗口/视图销毁时
+    /// 会移除注册在该目标上的监听器，若不重新注册，`Any` 订阅会对
+    /// **同 label 重建**的窗口永久失聪。
+    ///
     /// 回调只持有一个 `Weak<AppHandle>`，因此不会形成
     /// 「App → 监听器 → 回调 → AppHandle」的强引用环。
     fn install_lifecycle_listeners(&self) {
-        for event_name in [WINDOW_CREATED_EVENT, WEBVIEW_CREATED_EVENT] {
+        for (event_name, kind) in [
+            (WINDOW_CREATED_EVENT, InstanceKind::Window),
+            (WEBVIEW_CREATED_EVENT, InstanceKind::Webview),
+        ] {
             let weak_app: Weak<AppHandle<R>> = Arc::downgrade(&self.app);
             let delivery = Arc::clone(&self.delivery);
-            let handler = move |_event: Event| {
-                if let Some(app) = weak_app.upgrade() {
-                    Self::top_up_any_targets(&app, &delivery);
+            let handler = move |event: Event| {
+                let Some(app) = weak_app.upgrade() else {
+                    return;
+                };
+                let mut replaced = ReplacedTargets::default();
+                // 负载里没有 label 时退化为「只按 desired 做差集」。
+                if let Some(label) = created_label(&event) {
+                    replaced.push(kind, label);
                 }
+                Self::top_up_any_targets(&app, &delivery, &replaced);
             };
             self.app.listen(event_name, handler);
         }
@@ -743,7 +814,31 @@ impl<R: Runtime> EventRegistry<R> {
     /// 这个入口供单元测试直接验证补齐逻辑。
     #[allow(dead_code)]
     pub(crate) fn top_up_any_targets_now(&self) {
-        Self::top_up_any_targets(&self.app, &self.delivery);
+        Self::top_up_any_targets(&self.app, &self.delivery, &ReplacedTargets::default());
+    }
+
+    /// 测试用：模拟「某些 label 的实例被替换」并触发一次补齐。
+    ///
+    /// 生产路径是 `tauri://window-created` / `tauri://webview-created` 事件驱动
+    /// （见 [`Self::install_lifecycle_listeners`]）。MockRuntime 复现不了那条路径：
+    /// 窗口销毁不会从 tauri 的 manager 里移除窗口（`destroy()` 只发一条消息，
+    /// 而 MockRuntime 的消息循环只在 `run()` 里跑），而**同 label 重建**会被
+    /// tauri 的 `WindowLabelAlreadyExists` 拒绝。因此这里直接驱动同一个补齐函数，
+    /// 用真实的「注册/注销 Rust 监听器」来验证行为。
+    #[cfg(test)]
+    pub(crate) fn top_up_with_replaced_instances_now(
+        &self,
+        window_label: Option<&str>,
+        webview_label: Option<&str>,
+    ) {
+        let mut replaced = ReplacedTargets::default();
+        if let Some(label) = window_label {
+            replaced.push(InstanceKind::Window, label.to_string());
+        }
+        if let Some(label) = webview_label {
+            replaced.push(InstanceKind::Webview, label.to_string());
+        }
+        Self::top_up_any_targets(&self.app, &self.delivery, &replaced);
     }
 
     /// 把订阅目标解析成实际要注册的 Rust 监听目标。
@@ -856,10 +951,25 @@ impl<R: Runtime> EventRegistry<R> {
         })
     }
 
-    /// 为所有 `Any` 订阅补齐缺失标签的监听器。
+    /// 为所有 `Any` 订阅补齐缺失标签的监听器，并剔除已经失效的目标。
     ///
+    /// ## 补齐（缺失）
+    ///
+    /// 当前存在、但还没被订阅覆盖的窗口/视图 → 注册监听器。
     /// 已存在的不重复注册；引用计数按订阅数累加，退订时仍能正确释放。
-    fn top_up_any_targets(app: &AppHandle<R>, delivery: &Arc<Delivery>) {
+    ///
+    /// ## 剔除（失效）
+    ///
+    /// - 目标已不在 `desired` 里 → 窗口/视图已被销毁，tauri 已经移除了
+    ///   注册在该目标上的监听器，继续占着引用计数只会让退订时状态不一致；
+    /// - 目标的 label 出现在 [`ReplacedTargets`] 里 → 窗口/视图被**重建**
+    ///   （同 label 的新实例），旧监听器挂在已销毁的实例上，必须重新注册，
+    ///   否则 `Any` 订阅对该 label 永久失聪。
+    fn top_up_any_targets(
+        app: &AppHandle<R>,
+        delivery: &Arc<Delivery>,
+        replaced: &ReplacedTargets,
+    ) {
         let desired = Self::desired_any_targets(app);
 
         let mut state = delivery
@@ -873,19 +983,41 @@ impl<R: Runtime> EventRegistry<R> {
             };
             let subscription_ids: Vec<u32> = client.subscriptions.keys().copied().collect();
             for subscription_id in subscription_ids {
-                let (name, covered) = {
+                let name = {
                     let Some(subscription) = client.subscriptions.get(&subscription_id) else {
                         continue;
                     };
                     if !subscription.is_any {
                         continue;
                     }
-                    (
-                        subscription.name.clone(),
-                        subscription.listener_targets.clone(),
-                    )
+                    subscription.name.clone()
                 };
 
+                // 1) 剔除失效的目标。
+                let stale: Vec<EventTarget> = {
+                    let Some(subscription) = client.subscriptions.get(&subscription_id) else {
+                        continue;
+                    };
+                    subscription
+                        .listener_targets
+                        .iter()
+                        .filter(|target| !desired.contains(target) || replaced.is_replaced(target))
+                        .cloned()
+                        .collect()
+                };
+                for target in stale {
+                    Self::drop_listener_target(client, app, &name, &target);
+                    if let Some(subscription) = client.subscriptions.get_mut(&subscription_id) {
+                        subscription.listener_targets.retain(|kept| *kept != target);
+                    }
+                }
+
+                // 2) 补齐缺失的目标。
+                let covered: Vec<EventTarget> = client
+                    .subscriptions
+                    .get(&subscription_id)
+                    .map(|subscription| subscription.listener_targets.clone())
+                    .unwrap_or_default();
                 let missing: Vec<EventTarget> = desired
                     .iter()
                     .filter(|target| !covered.contains(target))
@@ -925,6 +1057,28 @@ impl<R: Runtime> EventRegistry<R> {
         }
     }
 
+    /// 剔除一个目标上的监听器：引用计数减一，归零才真正 `app.unlisten`。
+    fn drop_listener_target(
+        client: &mut ClientState,
+        app: &AppHandle<R>,
+        name: &str,
+        target: &EventTarget,
+    ) {
+        let key = (name.to_string(), target.clone());
+        let rust_event_id = {
+            let Some(entry) = client.listeners.get_mut(&key) else {
+                return;
+            };
+            entry.refcount = entry.refcount.saturating_sub(1);
+            if entry.refcount > 0 {
+                return;
+            }
+            entry.rust_event_id
+        };
+        client.listeners.remove(&key);
+        app.unlisten(rust_event_id);
+    }
+
     /// 在 Rust 侧注册监听器，返回 tauri 的监听 id。
     fn register_listener(
         app: &AppHandle<R>,
@@ -933,6 +1087,11 @@ impl<R: Runtime> EventRegistry<R> {
         target: &EventTarget,
         client_id: &str,
     ) -> Result<u32, String> {
+        #[cfg(test)]
+        if fault_injection::should_fail() {
+            return Err("注入的监听器注册失败".to_string());
+        }
+
         let delivery = Arc::clone(delivery);
         let owner = client_id.to_string();
         let event_name = name.to_string();
@@ -970,14 +1129,122 @@ fn target_not_found(kind: &str, label: &str) -> String {
     format!("target not found: {kind}:{label}（独立窗口或子 webview 需要 tauri unstable 特性）")
 }
 
+/// 实例类别：窗口实例 / 视图实例。
+///
+/// tauri 的「创建」广播分两种：窗口创建与视图（webview）创建，
+/// 二者的 label 语义不同（窗口 label vs 视图 label）。
+#[derive(Clone, Copy)]
+enum InstanceKind {
+    /// 窗口实例（`tauri://window-created`）。
+    Window,
+    /// 视图实例（`tauri://webview-created`）。
+    Webview,
+}
+
+/// 一轮补齐里「实例被替换」的标签。
+///
+/// 窗口/视图销毁时，tauri 会移除注册在该目标上的监听器；
+/// 若随后用**同一个 label** 重建，旧监听器已经失效，必须重新注册，
+/// 否则 `Any` 订阅会对该 label 永久失聪。
+///
+/// 这里靠创建事件里的 label 判定「哪个 label 的实例被换掉了」：
+/// `Window{label}` 对应窗口实例，`Webview{label}` / `WebviewWindow{label}`
+/// 对应视图实例——两类分开记，不会互相误伤。
+#[derive(Default)]
+struct ReplacedTargets {
+    /// 被替换的**窗口** label。
+    window_labels: Vec<String>,
+    /// 被替换的**视图** label。
+    webview_labels: Vec<String>,
+}
+
+impl ReplacedTargets {
+    /// 记下一个被替换的实例。
+    fn push(&mut self, kind: InstanceKind, label: String) {
+        match kind {
+            InstanceKind::Window => self.window_labels.push(label),
+            InstanceKind::Webview => self.webview_labels.push(label),
+        }
+    }
+
+    /// 判断某个已覆盖的目标是否因为实例被替换而失效。
+    fn is_replaced(&self, target: &EventTarget) -> bool {
+        match target {
+            EventTarget::Window { label } => self.window_labels.iter().any(|known| known == label),
+            EventTarget::Webview { label } | EventTarget::WebviewWindow { label } => {
+                self.webview_labels.iter().any(|known| known == label)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 从「窗口/视图创建」事件的负载里取出新实例的 label。
+///
+/// tauri 的负载是 `{"label":"main"}`（见 tauri 的 `webview::CreatedEvent`）。
+fn created_label(event: &Event) -> Option<String> {
+    let payload: serde_json::Value = serde_json::from_str(event.payload()).ok()?;
+    payload
+        .get("label")?
+        .as_str()
+        .map(|label| label.to_string())
+}
+
+/// 测试用的故障注入：让第 N 次监听器注册失败。
+///
+/// ## 为什么需要它
+///
+/// `register_listener` 只在「目标解析成功、注册时目标恰好消失」时失败，
+/// 这个窗口在真实运行时无法稳定复现；而「注册失败时的回滚」正是需要钉死的路径
+/// （回滚不能误伤别的订阅正在用的监听器）。因此这里注入一个失败点。
+///
+/// 状态放在 **线程局部**里：Rust 的测试用例各自跑在自己的线程上，
+/// 注入不会影响其它用例。
+#[cfg(test)]
+mod fault_injection {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// 已经尝试过的注册次数。
+        static ATTEMPTS: Cell<usize> = const { Cell::new(0) };
+        /// 要让第几次注册失败（0 = 不注入）。
+        static FAIL_AT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// 让接下来的第 `n` 次监听器注册失败。
+    pub(super) fn fail_registration_at(n: usize) {
+        ATTEMPTS.with(|attempts| attempts.set(0));
+        FAIL_AT.with(|fail_at| fail_at.set(n));
+    }
+
+    /// 关闭注入。
+    pub(super) fn reset() {
+        fail_registration_at(0);
+    }
+
+    /// 本次注册是否应当失败。
+    pub(super) fn should_fail() -> bool {
+        FAIL_AT.with(|fail_at| {
+            let target = fail_at.get();
+            if target == 0 {
+                return false;
+            }
+            ATTEMPTS.with(|attempts| {
+                attempts.set(attempts.get() + 1);
+                attempts.get() == target
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ClientOptions, Clock, EventRegistry};
+    use super::{fault_injection, ClientOptions, Clock, EventRegistry};
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
-    use tauri::{App, Emitter, EventTarget, WebviewWindowBuilder};
+    use tauri::{App, Emitter, Event, EventTarget, Listener, WebviewWindowBuilder};
 
     /// 构造一个带 `main` 窗口（webview window）的 mock 应用。
     fn mock_app() -> App<MockRuntime> {
@@ -988,6 +1255,26 @@ mod tests {
             .build()
             .expect("创建 main 窗口");
         app
+    }
+
+    /// 捕获一次 emit 派发的事件对象。
+    ///
+    /// tauri 在一次 emit 里给所有监听器派发**同一个** `Arc<str>`，
+    /// 因此同一批捕获到的 `Event` 的 payload 首地址相同——
+    /// 这正是桥侧去重所依赖的「同一次 emit」标识。
+    fn capture_events(app: &App<MockRuntime>, event_name: &str, listeners: usize) -> Vec<Event> {
+        let captured: Arc<Mutex<Vec<Event>>> = Arc::new(Mutex::new(Vec::new()));
+        for _ in 0..listeners {
+            let sink = Arc::clone(&captured);
+            app.listen(event_name, move |event| {
+                sink.lock().expect("锁").push(event);
+            });
+        }
+        app.emit(event_name, serde_json::json!({ "n": 1 }))
+            .expect("触发事件");
+        let events = captured.lock().expect("锁").clone();
+        assert_eq!(events.len(), listeners);
+        events
     }
 
     /// 可手动推进的时钟：测试里用它控制时间流逝，避免真的等待。
@@ -1496,10 +1783,27 @@ mod tests {
             .listen("client-c", "tick", EventTarget::Any)
             .expect("订阅 c");
 
-        let state = registry.delivery.state.lock().expect("锁");
-        assert!(!state.clients.contains_key("client-a"));
-        assert!(state.clients.contains_key("client-b"));
-        assert!(state.clients.contains_key("client-c"));
+        {
+            let state = registry.delivery.state.lock().expect("锁");
+            assert!(!state.clients.contains_key("client-a"));
+            assert!(state.clients.contains_key("client-b"));
+            assert!(state.clients.contains_key("client-c"));
+        }
+
+        // 淘汰必须把该客户端的 Rust 监听器也注销掉。
+        // 观测方式：用**同名**客户端重新订阅**另一个**事件名，
+        // 再 emit 旧事件名——若旧监听器还在，它会把事件投到这个新客户端上。
+        registry
+            .listen("client-a", "data", EventTarget::Any)
+            .expect("重新订阅");
+        app.emit("tick", serde_json::json!({ "n": 1 }))
+            .expect("触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert!(
+            outcome.events.is_empty(),
+            "被淘汰客户端的 Rust 监听器必须已 unlisten"
+        );
     }
 
     #[test]
@@ -1523,8 +1827,182 @@ mod tests {
         clock.advance(1_000);
         registry.sweep();
 
+        {
+            let state = registry.delivery.state.lock().expect("锁");
+            assert!(!state.clients.contains_key("client-a"));
+        }
+
+        // 同上：淘汰后该客户端的 Rust 监听器必须已注销。
+        registry
+            .listen("client-a", "data", EventTarget::Any)
+            .expect("重新订阅");
+        app.emit("tick", serde_json::json!({ "n": 1 }))
+            .expect("触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert!(
+            outcome.events.is_empty(),
+            "被淘汰客户端的 Rust 监听器必须已 unlisten"
+        );
+    }
+
+    #[test]
+    fn interleaved_emits_do_not_enqueue_the_same_event_twice() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+
+        // 同一次 emit 派发的两个事件：共享同一个 payload 分配。
+        let tick_events = capture_events(&app, "probe-tick", 2);
+        // 另一次 emit 的一个事件：payload 是另一块内存。
+        let data_events = capture_events(&app, "probe-data", 1);
+
+        assert_eq!(
+            tick_events[0].payload().as_ptr(),
+            tick_events[1].payload().as_ptr(),
+            "同一次 emit 的 payload 首地址必须相同"
+        );
+        assert_ne!(
+            tick_events[0].payload().as_ptr(),
+            data_events[0].payload().as_ptr(),
+            "不同 emit 的 payload 首地址必须不同"
+        );
+
+        // 构造交错序列：A1(tick) → B1(data) → A2(tick)。
+        // 若只记住「上一次」投递，A2 的判重会失败 → tick 入队两次，
+        // 浏览器侧的回调被调用两次。
+        registry
+            .delivery
+            .deliver("client-a", "tick", tick_events[0].clone());
+        registry
+            .delivery
+            .deliver("client-a", "data", data_events[0].clone());
+        registry
+            .delivery
+            .deliver("client-a", "tick", tick_events[1].clone());
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 2, "tick 只应入队一次");
+        assert_eq!(outcome.events[0].event, "tick");
+        assert_eq!(outcome.events[1].event, "data");
+    }
+
+    #[test]
+    fn failed_listen_rollback_keeps_existing_listeners_alive() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        // 先订阅 `App` 目标：它的 Rust 监听器是**既有**的。
+        registry
+            .listen("client-a", "tick", EventTarget::App)
+            .expect("订阅 App");
+
+        // `Any` 展开成 App / Window / Webview / WebviewWindow 四个目标，
+        // 其中 `App` 已经存在（复用既有监听器，不会注册新的）。
+        // 因此接下来的注册依次是 Window(1) → Webview(2) → WebviewWindow(3)，
+        // 让第 3 次失败 → 回滚时只应撤销本次新建的 Window / Webview 两个。
+        fault_injection::fail_registration_at(3);
+        let error = registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect_err("注册失败应当返回错误");
+        fault_injection::reset();
+        assert!(error.contains("注入"), "错误应来自注入的失败点: {error}");
+
+        // 回滚不能误伤**既有**订阅正在用的监听器：那条 `App` 订阅仍然有效。
+        app.emit("tick", serde_json::json!({ "n": 1 }))
+            .expect("触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1, "既有订阅必须仍然能收到事件");
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
+
+        // 引用计数也必须保持一致：既有订阅仍占着 App 监听器。
         let state = registry.delivery.state.lock().expect("锁");
-        assert!(!state.clients.contains_key("client-a"));
+        let client = state.clients.get("client-a").expect("客户端仍在");
+        let entry = client
+            .listeners
+            .get(&("tick".to_string(), EventTarget::App))
+            .expect("App 监听器仍在");
+        assert_eq!(entry.refcount, 1);
+    }
+
+    #[test]
+    fn any_target_survives_window_recreated_with_same_label() {
+        let app = mock_app();
+        let registry = EventRegistry::new(app.handle().clone());
+
+        registry
+            .listen("client-a", "tick", EventTarget::Any)
+            .expect("订阅");
+
+        // 记下当前的监听器 id。
+        let old_ids: Vec<u32> = {
+            let state = registry.delivery.state.lock().expect("锁");
+            let client = state.clients.get("client-a").expect("客户端仍在");
+            client
+                .listeners
+                .iter()
+                .filter(|((_, target), _)| {
+                    matches!(
+                        target,
+                        EventTarget::Window { .. }
+                            | EventTarget::Webview { .. }
+                            | EventTarget::WebviewWindow { .. }
+                    )
+                })
+                .map(|(_, entry)| entry.rust_event_id)
+                .collect()
+        };
+        assert_eq!(old_ids.len(), 3, "Any 订阅应覆盖窗口的三个目标");
+
+        // 模拟窗口销毁：tauri 在窗口销毁时会移除注册在该目标上的监听器
+        // （`Listeners::remove_listeners_for_target`）。
+        // MockRuntime 的 `destroy()` 不会走完销毁流程，这里直接复刻 tauri 的行为。
+        for rust_event_id in &old_ids {
+            app.unlisten(*rust_event_id);
+        }
+
+        // 用同一个 label 重建窗口 → 补齐逻辑必须重新注册该 label 上的监听器。
+        registry.top_up_with_replaced_instances_now(Some("main"), Some("main"));
+
+        let new_ids: Vec<u32> = {
+            let state = registry.delivery.state.lock().expect("锁");
+            let client = state.clients.get("client-a").expect("客户端仍在");
+            client
+                .listeners
+                .iter()
+                .filter(|((_, target), _)| {
+                    matches!(
+                        target,
+                        EventTarget::Window { .. }
+                            | EventTarget::Webview { .. }
+                            | EventTarget::WebviewWindow { .. }
+                    )
+                })
+                .map(|(_, entry)| entry.rust_event_id)
+                .collect()
+        };
+        assert_eq!(new_ids.len(), 3);
+        for new_id in &new_ids {
+            assert!(
+                !old_ids.contains(new_id),
+                "重建后必须重新注册监听器（旧 id: {old_ids:?}）"
+            );
+        }
+
+        // 重建后的窗口必须能把事件投进队列。
+        app.emit_to(
+            EventTarget::window("main"),
+            "tick",
+            serde_json::json!({ "n": 1 }),
+        )
+        .expect("定向触发事件");
+
+        let outcome = registry.poll("client-a", 0).expect("轮询");
+        assert_eq!(outcome.events.len(), 1);
+        assert_eq!(outcome.events[0].payload, serde_json::json!({ "n": 1 }));
     }
 
     #[test]
