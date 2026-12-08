@@ -1,7 +1,8 @@
 import { discoverBridge, waitForBridge } from './discovery';
 import type { BridgeDescriptor } from './types';
-export type { BridgeDescriptor, BridgeEvent, ClientId, InvokeOptions, TauriInternals, } from './types';
+export type { BridgeDescriptor, BridgeEvent, BridgeHealth, ClientId, InvokeOptions, TauriInternals, } from './types';
 export { getClientId } from './discovery';
+export { BRIDGE_TOKEN_HEADER, CHANNEL_EVENT_NAME, DEFAULT_INVOKE_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS, } from './constants';
 /** 安装参数。 */
 export interface InstallWebDevBridgeOptions {
     /** 显式指定桥的基地址。 */
@@ -10,6 +11,8 @@ export interface InstallWebDevBridgeOptions {
     port?: number;
     /** 承载 IPC 的窗口标签，默认 `main`。 */
     windowLabel?: string;
+    /** 承载 IPC 的 webview 标签（`metadata.currentWebview.label`），默认同 `windowLabel`。 */
+    webviewLabel?: string;
     /** 是否订阅事件流，默认 `true`。 */
     events?: boolean;
     /** 事件轮询间隔（毫秒），默认 1000。 */
@@ -20,6 +23,12 @@ export interface InstallWebDevBridgeOptions {
     fallbackPort?: number;
     /** 等待桥就绪的最长时间（毫秒），默认 15000。 */
     timeoutMs?: number;
+    /** 探活超时（毫秒），默认 5000。 */
+    probeTimeoutMs?: number;
+    /** 单次命令调用的超时（毫秒），默认 35000。 */
+    invokeTimeoutMs?: number;
+    /** 显式指定鉴权令牌；缺省时用描述文件里的令牌。 */
+    token?: string;
     /** 注入的 fetch 实现（测试用）。 */
     fetchImpl?: typeof fetch;
 }

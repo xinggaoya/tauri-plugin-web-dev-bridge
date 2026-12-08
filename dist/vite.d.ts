@@ -1,11 +1,12 @@
+import type { BridgeDescriptor } from './types.ts';
 /** 最小化的 vite dev server 形态（避免把 vite 变成硬依赖）。 */
-interface ViteDevServerLike {
+export interface ViteDevServerLike {
     middlewares: {
         use(route: string, handler: (req: unknown, res: ViteResponseLike, next: (error?: unknown) => void) => void): void;
     };
 }
 /** 最小化的 vite 响应对象形态。 */
-interface ViteResponseLike {
+export interface ViteResponseLike {
     setHeader(name: string, value: string): void;
     statusCode?: number;
     end(chunk?: string): void;
@@ -26,13 +27,11 @@ export interface WebDevBridgeVitePluginOptions {
 /**
  * 读取 Rust 侧写下的描述文件。
  *
- * 描述文件在应用启动时写入，包含实际监听端口（可能是系统随机分配的）。
+ * 描述文件在应用启动时写入，包含实际监听端口（可能是系统随机分配的）、
+ * 鉴权令牌与应用标识。应用已经退出时（进程不在了）返回 `null`，
+ * 避免把上一次运行留下的陈旧数据发给浏览器。
  */
-export declare function readBridgeDescriptor(descriptorPath?: string): {
-    port: number;
-    pid: number;
-    url: string;
-} | null;
+export declare function readBridgeDescriptor(descriptorPath?: string): BridgeDescriptor | null;
 /**
  * vite 插件：把桥的发现信息挂到 dev server 上。
  *
@@ -49,5 +48,4 @@ export declare function readBridgeDescriptor(descriptorPath?: string): {
  * ```
  */
 export declare function webDevBridgeVitePlugin(options?: WebDevBridgeVitePluginOptions): VitePluginLike;
-export {};
 //# sourceMappingURL=vite.d.ts.map

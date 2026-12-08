@@ -13,6 +13,29 @@ export interface BridgeDescriptor {
   pid: number
   /** 桥的基地址，形如 `http://127.0.0.1:6222`。 */
   url: string
+  /** 鉴权令牌（64 位小写十六进制）。桥重启后会变化。 */
+  token?: string
+  /** 宿主应用标识（`app.config().identifier`）。 */
+  app?: string
+  /** 进程启动时刻（Unix 毫秒）。 */
+  startedAt?: number
+}
+
+/** 桥的 `/health` 响应。 */
+export interface BridgeHealth {
+  ok?: boolean
+  /** 固定为 `tauri-plugin-web-dev-bridge`，探活时必须校验。 */
+  bridge?: string
+  /** 桥的版本号。 */
+  version?: string
+  /** 宿主应用进程号。 */
+  pid?: number
+  /** 宿主应用标识。 */
+  app?: string
+  /** 承载 IPC 的 webview 标签。 */
+  webview?: string
+  /** 进程启动时刻（Unix 毫秒）。 */
+  startedAt?: number
 }
 
 /** 浏览器侧的客户端标识：用于把事件订阅按标签页隔离。 */
@@ -29,6 +52,8 @@ export interface InvokeEnvelope<T = unknown> {
   data?: T
   /** 失败时的错误负载（与 Tauri IPC 的 reject 值同构）。 */
   error?: unknown
+  /** `data` 是 base64 编码的原始字节时出现（此时 `data` 是字符串）。 */
+  encoding?: 'base64' | string
 }
 
 /** 桥推送的事件。 */
@@ -37,10 +62,13 @@ export interface BridgeEvent {
   event: string
   /** 事件负载。 */
   payload: unknown
+  /** 事件序号（由桥分配，用于增量拉取）。 */
+  seq?: number
 }
 
 /** `window.__TAURI_INTERNALS__.invoke` 的第三个参数。 */
 export interface InvokeOptions {
+  /** 透传给应用的额外请求头（键必须匹配 `^[A-Za-z0-9-]+$`）。 */
   headers?: Record<string, string>
 }
 
@@ -55,6 +83,11 @@ export interface TauriInternals {
     currentWindow: {
       label: string
     }
+    currentWebview: {
+      label: string
+    }
   }
+  /** 官方注入的插件表（浏览器侧没有真实插件，保持空对象）。 */
+  plugins: Record<string, unknown>
   callbacks: Map<number, TauriCallback>
 }

@@ -2,9 +2,13 @@ import { discoverBridge, getClientId, waitForBridge } from './discovery';
 import { createTauriInternals } from './internals';
 import { BridgeTransport } from './transport';
 export { getClientId } from './discovery';
+export { BRIDGE_TOKEN_HEADER, CHANNEL_EVENT_NAME, DEFAULT_INVOKE_TIMEOUT_MS, DEFAULT_PROBE_TIMEOUT_MS, } from './constants';
 /** 是否运行在 Tauri 环境里。 */
 export function isTauriRuntime() {
     const scope = globalThis;
+    // 我们自己的 shim 也会注入 `__TAURI_INTERNALS__`——那不是真实的 Tauri 环境。
+    if (scope.__TAURI_DEV_BRIDGE__)
+        return false;
     return Boolean(scope.isTauri || scope.__TAURI_INTERNALS__);
 }
 /**
@@ -25,6 +29,11 @@ export function isTauriRuntime() {
  */
 export function installWebDevBridge(options = {}) {
     const scope = globalThis;
+    // 重复安装时返回同一个句柄：重复注入会覆盖掉正在工作的 shim，
+    // 让业务代码手里的回调表与轮询状态对不上。
+    const existing = scope.__TAURI_DEV_BRIDGE__;
+    if (existing)
+        return existing;
     if (isTauriRuntime()) {
         return {
             installed: false,
@@ -36,62 +45,76 @@ export function installWebDevBridge(options = {}) {
     const clientId = getClientId();
     let cached = null;
     let pending = null;
-    const resolveDescriptor = async () => {
+    /** 丢掉缓存的描述信息（桥重启后端口与 token 都会变）。 */
+    const invalidate = () => {
+        cached = null;
+        pending = null;
+    };
+    const resolveDescriptor = () => {
         if (cached)
-            return cached;
+            return Promise.resolve(cached);
         if (!pending) {
-            pending = waitForBridge({
+            const current = waitForBridge({
                 baseUrl: options.baseUrl,
                 port: options.port,
                 discoveryRoute: options.discoveryRoute,
                 fallbackPort: options.fallbackPort,
                 timeoutMs: options.timeoutMs,
+                probeTimeoutMs: options.probeTimeoutMs,
                 fetchImpl: options.fetchImpl,
             }).then((descriptor) => {
-                cached = descriptor;
-                if (!descriptor) {
-                    // 失败时清空进行中的 Promise，允许后续调用重试。
+                // 期间可能被 `invalidate()` 作废了——这时不要把陈旧结果写回缓存。
+                if (pending === current) {
                     pending = null;
+                    if (descriptor)
+                        cached = descriptor;
                 }
                 return descriptor;
             });
+            pending = current;
         }
         return pending;
     };
-    const transport = new BridgeTransport(resolveDescriptor, options.fetchImpl);
+    const transport = new BridgeTransport({
+        resolveDescriptor,
+        fetchImpl: options.fetchImpl,
+        invalidate,
+        token: options.token,
+        timeoutMs: options.invokeTimeoutMs,
+    });
+    const windowLabel = options.windowLabel ?? 'main';
+    const webviewLabel = options.webviewLabel ?? windowLabel;
+    let closeEventPolling = null;
+    let startEventPolling = null;
     const bundle = createTauriInternals({
         transport,
-        windowLabel: options.windowLabel ?? 'main',
+        windowLabel,
+        webviewLabel,
+        // 事件轮询**懒启动**：首次 `plugin:event|listen` 之后才开始，
+        // 没订阅事件的页面完全不必打扰本机上的桥。
+        onEventSubscribed: () => startEventPolling?.(),
     });
+    startEventPolling = () => {
+        if (closeEventPolling || options.events === false)
+            return;
+        closeEventPolling = transport.startEventPolling((event) => bundle.dispatchEvent(event), options.eventPollIntervalMs);
+    };
     scope.__TAURI_INTERNALS__ = bundle.internals;
     scope.__TAURI_EVENT_PLUGIN_INTERNALS__ = bundle.eventPluginInternals;
-    let closeEventStream = null;
-    if (options.events !== false) {
-        closeEventStream = transport.startEventPolling((event) => bundle.dispatchEvent(event), options.eventPollIntervalMs);
-    }
     const handle = {
         installed: true,
         clientId,
-        ready: async () => {
-            const descriptor = await resolveDescriptor();
-            if (!descriptor && options.baseUrl) {
-                return {
-                    port: options.port ?? 0,
-                    pid: 0,
-                    url: options.baseUrl,
-                };
-            }
-            return descriptor;
-        },
+        ready: async () => resolveDescriptor(),
         dispose: () => {
-            closeEventStream?.();
-            closeEventStream = null;
+            closeEventPolling?.();
+            closeEventPolling = null;
             delete scope.__TAURI_INTERNALS__;
             delete scope.__TAURI_EVENT_PLUGIN_INTERNALS__;
+            delete scope.__TAURI_DEV_BRIDGE__;
         },
     };
-    scope.__TAURI_DEV_BRIDGE__ =
-        handle;
+    // 暴露给调试工具 / 自动化测试：可以直接查询桥状态与客户端标识。
+    scope.__TAURI_DEV_BRIDGE__ = handle;
     return handle;
 }
 export { discoverBridge, waitForBridge };

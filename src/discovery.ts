@@ -1,5 +1,12 @@
-import { CLIENT_ID_STORAGE_KEY, DEFAULT_BRIDGE_PORT, DISCOVERY_ROUTE } from './constants'
-import type { BridgeDescriptor, ClientId } from './types'
+import {
+  BRIDGE_HEALTH_MARKER,
+  CLIENT_ID_STORAGE_KEY,
+  DEFAULT_BRIDGE_PORT,
+  DEFAULT_PROBE_TIMEOUT_MS,
+  DISCOVERY_ROUTE,
+} from './constants'
+import { createTimeout } from './timeout'
+import type { BridgeDescriptor, BridgeHealth, ClientId } from './types'
 
 /** 端口发现的可调参数。 */
 export interface DiscoveryOptions {
@@ -13,6 +20,8 @@ export interface DiscoveryOptions {
   fallbackPort?: number
   /** 注入的 fetch 实现（测试用）。 */
   fetchImpl?: typeof fetch
+  /** 探活超时（毫秒），默认 5000。 */
+  probeTimeoutMs?: number
 }
 
 function resolveFetch(fetchImpl?: typeof fetch): typeof fetch {
@@ -60,34 +69,72 @@ export function getClientId(): ClientId {
   return generated
 }
 
-/** 探测指定端口是否为桥。 */
-async function probePort(port: number, fetchImpl: typeof fetch): Promise<BridgeDescriptor | null> {
+/**
+ * 探活：确认某个地址上跑着的确实是**本桥**。
+ *
+ * 只看 `HTTP 200` 是不够的——本机上任何一个占用该端口的服务都会被误认成桥，
+ * 因此必须校验 `/health` 里的 `bridge` 字段。
+ */
+async function probeHealth(
+  url: string,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+): Promise<BridgeHealth | null> {
+  const timeout = createTimeout(timeoutMs)
   try {
-    const response = await fetchImpl(`${buildBaseUrl(port)}/health`, {
+    const response = await fetchImpl(`${url}/health`, {
       method: 'GET',
       headers: { Accept: 'application/json' },
+      signal: timeout.signal,
     })
     if (!response.ok) return null
-    const body = (await response.json()) as Partial<BridgeDescriptor> | null
-    return {
-      port,
-      pid: typeof body?.pid === 'number' ? body.pid : 0,
-      url: buildBaseUrl(port),
-    }
+
+    const body = (await response.json()) as BridgeHealth | null
+    if (!body || typeof body !== 'object') return null
+    if (body.bridge !== BRIDGE_HEALTH_MARKER) return null
+    return body
   } catch {
     return null
+  } finally {
+    timeout.clear()
   }
+}
+
+/**
+ * 探测指定端口是否为桥。
+ *
+ * `expectedApp` 已知时，`/health` 返回的 `app` 必须与它一致——
+ * 否则说明描述文件是上一次运行留下的陈旧数据。
+ */
+async function probePort(
+  port: number,
+  fetchImpl: typeof fetch,
+  timeoutMs: number,
+  expectedApp?: string,
+): Promise<BridgeDescriptor | null> {
+  const health = await probeHealth(buildBaseUrl(port), fetchImpl, timeoutMs)
+  if (!health) return null
+  if (expectedApp && health.app !== expectedApp) return null
+
+  const descriptor: BridgeDescriptor = {
+    port,
+    pid: typeof health.pid === 'number' ? health.pid : 0,
+    url: buildBaseUrl(port),
+  }
+  if (health.app) descriptor.app = health.app
+  return descriptor
 }
 
 /**
  * 发现桥。
  *
  * 顺序：
- * 1. 显式 `baseUrl` / `port`；
- * 2. 同源发现路由（由 vite 中间件提供，读 Rust 侧写的描述文件）；
- * 3. 兜底探测默认端口。
+ * 1. 显式 `baseUrl`；
+ * 2. 显式 `port`（探测失败就直接放弃，**不回退**到发现路由或默认端口）；
+ * 3. 同源发现路由（由 vite 中间件提供，读 Rust 侧写的描述文件）；
+ * 4. 兜底探测默认端口。
  *
- * 三条路都失败时返回 `null`——通常意味着桌面应用还没启动。
+ * 四条路都失败时返回 `null`——通常意味着桌面应用还没启动。
  */
 export async function discoverBridge(
   options: DiscoveryOptions = {},
@@ -101,10 +148,12 @@ export async function discoverBridge(
   }
 
   const fetchImpl = resolveFetch(options.fetchImpl)
+  const probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS
 
   if (options.port) {
-    const probed = await probePort(options.port, fetchImpl)
-    if (probed) return probed
+    // 显式端口就是用户的明确意图：探测失败时直接放弃，
+    // 不要再偷偷回退到别的端口——那只会把请求打到别的服务上。
+    return probePort(options.port, fetchImpl, probeTimeoutMs)
   }
 
   const route = options.discoveryRoute ?? DISCOVERY_ROUTE
@@ -117,8 +166,18 @@ export async function discoverBridge(
       const body = (await response.json()) as unknown
       if (isDescriptor(body)) {
         // 描述文件可能是上一次运行留下的陈旧数据，因此再探活一次。
-        const probed = await probePort(body.port, fetchImpl)
-        if (probed) return { ...probed, pid: body.pid || probed.pid }
+        const probed = await probePort(body.port, fetchImpl, probeTimeoutMs, body.app)
+        if (probed) {
+          const descriptor: BridgeDescriptor = {
+            port: probed.port,
+            pid: body.pid || probed.pid,
+            url: probed.url,
+          }
+          if (body.token) descriptor.token = body.token
+          if (body.app) descriptor.app = body.app
+          if (typeof body.startedAt === 'number') descriptor.startedAt = body.startedAt
+          return descriptor
+        }
       }
     }
   } catch {
@@ -126,7 +185,7 @@ export async function discoverBridge(
   }
 
   const fallbackPort = options.fallbackPort ?? DEFAULT_BRIDGE_PORT
-  return probePort(fallbackPort, fetchImpl)
+  return probePort(fallbackPort, fetchImpl, probeTimeoutMs)
 }
 
 /**

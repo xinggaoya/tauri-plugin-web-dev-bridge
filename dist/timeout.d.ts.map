@@ -1,0 +1,1 @@
+{"version":3,"file":"timeout.d.ts","sourceRoot":"","sources":["../src/timeout.ts"],"names":[],"mappings":"AAAA;;;;;GAKG;AAEH,iBAAiB;AACjB,MAAM,WAAW,aAAa;IAC5B,4CAA4C;IAC5C,QAAQ,CAAC,MAAM,EAAE,WAAW,GAAG,SAAS,CAAA;IACxC,kBAAkB;IAClB,KAAK,IAAI,IAAI,CAAA;CACd;AAED,oBAAoB;AACpB,wBAAgB,aAAa,CAAC,SAAS,EAAE,MAAM,GAAG,aAAa,CA2B9D"}

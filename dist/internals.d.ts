@@ -19,6 +19,10 @@ export interface CreateInternalsOptions {
     transport: BridgeTransport;
     /** 承载 IPC 的窗口标签。 */
     windowLabel: string;
+    /** 承载 IPC 的 webview 标签，默认与 `windowLabel` 相同。 */
+    webviewLabel?: string;
+    /** 首次订阅事件时回调（用于懒启动事件轮询）。 */
+    onEventSubscribed?: () => void;
 }
 /**
  * 构造一份 `window.__TAURI_INTERNALS__` 的浏览器实现。
@@ -29,7 +33,7 @@ export interface CreateInternalsOptions {
  *
  * 事件插件命令（`plugin:event|listen` / `plugin:event|unlisten`）在这里**本地处理**：
  * 官方实现会把回调注册进真实 WebView 的 JS 侧，浏览器里没有那个上下文；
- * 这里改为在浏览器内维护回调表，事件负载则经 SSE 通道送达。
+ * 这里改为在浏览器内维护回调表，事件负载则经轮询通道送达。
  */
 export declare function createTauriInternals(options: CreateInternalsOptions): TauriInternalsBundle;
 //# sourceMappingURL=internals.d.ts.map

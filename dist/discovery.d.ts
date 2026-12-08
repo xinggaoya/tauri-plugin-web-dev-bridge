@@ -11,6 +11,8 @@ export interface DiscoveryOptions {
     fallbackPort?: number;
     /** 注入的 fetch 实现（测试用）。 */
     fetchImpl?: typeof fetch;
+    /** 探活超时（毫秒），默认 5000。 */
+    probeTimeoutMs?: number;
 }
 /** 由端口拼出基地址。 */
 export declare function buildBaseUrl(port: number): string;
@@ -26,11 +28,12 @@ export declare function getClientId(): ClientId;
  * 发现桥。
  *
  * 顺序：
- * 1. 显式 `baseUrl` / `port`；
- * 2. 同源发现路由（由 vite 中间件提供，读 Rust 侧写的描述文件）；
- * 3. 兜底探测默认端口。
+ * 1. 显式 `baseUrl`；
+ * 2. 显式 `port`（探测失败就直接放弃，**不回退**到发现路由或默认端口）；
+ * 3. 同源发现路由（由 vite 中间件提供，读 Rust 侧写的描述文件）；
+ * 4. 兜底探测默认端口。
  *
- * 三条路都失败时返回 `null`——通常意味着桌面应用还没启动。
+ * 四条路都失败时返回 `null`——通常意味着桌面应用还没启动。
  */
 export declare function discoverBridge(options?: DiscoveryOptions): Promise<BridgeDescriptor | null>;
 /**

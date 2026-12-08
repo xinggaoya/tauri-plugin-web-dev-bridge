@@ -17,3 +17,6 @@ src-tauri/Cargo.lock
 *.log
 .DS_Store
 Thumbs.db
+
+# 前端覆盖率报告（pnpm test:coverage 产物）
+coverage/

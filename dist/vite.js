@@ -1,29 +1,71 @@
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { BRIDGE_DESCRIPTOR_FILE, DISCOVERY_ROUTE } from "./constants.js";
+import { BRIDGE_DESCRIPTOR_FILE, DESCRIPTOR_PATH_ENV, DISCOVERY_ROUTE } from "./constants.js";
+/**
+ * 解析描述文件路径。
+ *
+ * `WEB_DEV_BRIDGE_DESCRIPTOR` 环境变量**优先**——与 Rust 侧保持一致，
+ * 否则前端与后端会读到两份不同的描述文件。
+ */
+function resolveDescriptorPath(explicitPath) {
+    const fromEnv = process.env[DESCRIPTOR_PATH_ENV];
+    if (fromEnv && fromEnv.trim() !== '')
+        return fromEnv;
+    if (explicitPath)
+        return explicitPath;
+    return join(tmpdir(), BRIDGE_DESCRIPTOR_FILE);
+}
+/**
+ * 进程是否还活着。
+ *
+ * `process.kill(pid, 0)` 不会真的发信号，只是做存在性检查；
+ * `EPERM` 表示进程存在但当前用户无权发信号——那也算活着。
+ */
+function isProcessAlive(pid) {
+    if (!Number.isInteger(pid) || pid <= 0)
+        return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    }
+    catch (error) {
+        const code = error?.code;
+        return code === 'EPERM';
+    }
+}
+function isDescriptor(value) {
+    if (typeof value !== 'object' || value === null)
+        return false;
+    const descriptor = value;
+    return (typeof descriptor.port === 'number' &&
+        Number.isFinite(descriptor.port) &&
+        descriptor.port > 0 &&
+        typeof descriptor.pid === 'number' &&
+        Number.isInteger(descriptor.pid));
+}
 /**
  * 读取 Rust 侧写下的描述文件。
  *
- * 描述文件在应用启动时写入，包含实际监听端口（可能是系统随机分配的）。
+ * 描述文件在应用启动时写入，包含实际监听端口（可能是系统随机分配的）、
+ * 鉴权令牌与应用标识。应用已经退出时（进程不在了）返回 `null`，
+ * 避免把上一次运行留下的陈旧数据发给浏览器。
  */
 export function readBridgeDescriptor(descriptorPath) {
-    const path = descriptorPath ?? join(tmpdir(), BRIDGE_DESCRIPTOR_FILE);
+    const path = resolveDescriptorPath(descriptorPath);
+    let parsed;
     try {
-        const raw = readFileSync(path, 'utf8');
-        const parsed = JSON.parse(raw);
-        if (typeof parsed.port !== 'number' || !Number.isFinite(parsed.port))
-            return null;
-        return {
-            port: parsed.port,
-            pid: typeof parsed.pid === 'number' ? parsed.pid : 0,
-            url: typeof parsed.url === 'string' ? parsed.url : `http://127.0.0.1:${parsed.port}`,
-        };
+        parsed = JSON.parse(readFileSync(path, 'utf8'));
     }
     catch {
         // 应用还没启动，或描述文件不可读。
         return null;
     }
+    if (!isDescriptor(parsed))
+        return null;
+    if (!isProcessAlive(parsed.pid))
+        return null;
+    return parsed;
 }
 /**
  * vite 插件：把桥的发现信息挂到 dev server 上。
@@ -51,12 +93,14 @@ export function webDevBridgeVitePlugin(options = {}) {
                 const descriptor = readBridgeDescriptor(descriptorPath);
                 res.setHeader('Content-Type', 'application/json; charset=utf-8');
                 res.setHeader('Cache-Control', 'no-store');
-                res.end(JSON.stringify(descriptor ?? {
-                    port: null,
-                    pid: null,
-                    url: null,
-                    hint: '桌面应用尚未启动：请运行 `pnpm tauri dev` 后刷新页面。',
-                }));
+                if (!descriptor) {
+                    // 桌面应用尚未启动：返回 `null` 负载，并附带一句提示（放在响应头里，
+                    // 保持响应体是合法的 JSON 值）。
+                    res.setHeader('X-Tauri-Dev-Bridge-Hint', '桌面应用尚未启动：请运行 `pnpm tauri dev` 后刷新页面。');
+                    res.end('null');
+                    return;
+                }
+                res.end(JSON.stringify(descriptor));
             });
         },
     };
