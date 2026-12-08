@@ -26,8 +26,13 @@ tauri = { version = "2.10", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
-tracing = "0.1"
 url = "2"
+# v0.2 加固新增：鉴权令牌（getrandom）、启动错误（thiserror）、
+# 二进制响应信封（base64）、日志（log，便于宿主接入 tauri-plugin-log）。
+getrandom = "0.3"
+thiserror = "2"
+base64 = "0.22"
+log = "0.4"
 
 [features]
 default = []

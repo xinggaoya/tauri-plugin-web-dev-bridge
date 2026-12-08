@@ -6,9 +6,11 @@
 //! "构造 `InvokeRequest` 时必须引用的 key"。因此可以在应用进程内部合成一条
 //! 与 WebView 完全等价的 IPC 消息，让它走**同一套**命令分发、ACL 与错误处理。
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::Value;
+use tauri::http::{HeaderMap, HeaderName, HeaderValue};
 use tauri::ipc::{CallbackFn, InvokeBody, InvokeResponse, InvokeResponseBody};
 use tauri::webview::InvokeRequest;
 use tauri::{AppHandle, EventTarget, Manager, Runtime};
@@ -40,6 +42,14 @@ pub(crate) struct BridgeContext<R: Runtime> {
     pub(crate) webview_label: String,
     /// 单次调用超时。
     pub(crate) timeout: Duration,
+    /// 本次启动的鉴权令牌（64 位小写十六进制）。
+    pub(crate) token: String,
+    /// 是否要求携带令牌（`require_token(false)` 时跳过令牌校验）。
+    pub(crate) require_token: bool,
+    /// 进程启动时刻（Unix 毫秒）。
+    pub(crate) started_at: u64,
+    /// 宿主应用标识（`app.config().identifier`）。
+    pub(crate) app_id: String,
 }
 
 /// 手写 `Clone`：`#[derive(Clone)]` 会额外要求 `R: Clone`，
@@ -52,14 +62,53 @@ impl<R: Runtime> Clone for BridgeContext<R> {
             invoke_key: self.invoke_key.clone(),
             webview_label: self.webview_label.clone(),
             timeout: self.timeout,
+            token: self.token.clone(),
+            require_token: self.require_token,
+            started_at: self.started_at,
+            app_id: self.app_id.clone(),
         }
     }
+}
+
+/// 一次调用的参数。
+///
+/// 浏览器侧要么发 JSON（`args`），要么发 base64 编码的原始字节（`argsBase64`），
+/// 后者对应官方的「顶层 raw body」。
+#[derive(Debug, Clone)]
+pub(crate) enum InvokeArgs {
+    /// JSON 负载。
+    Json(Value),
+    /// 原始字节负载。
+    Raw(Vec<u8>),
+}
+
+impl InvokeArgs {
+    /// 取 JSON 负载（原始字节负载没有 JSON 形态）。
+    fn into_json(self) -> Option<Value> {
+        match self {
+            InvokeArgs::Json(value) => Some(value),
+            InvokeArgs::Raw(_) => None,
+        }
+    }
+}
+
+/// 一次调用的结果。
+#[derive(Debug, Clone)]
+pub(crate) enum InvokeOutcome {
+    /// JSON 负载。
+    Json(Value),
+    /// 原始字节负载（服务端包成 `{ data: <base64>, encoding: "base64" }`）。
+    Raw(Vec<u8>),
 }
 
 /// 执行一次来自浏览器的调用。
 ///
 /// 返回 `Ok(value)` 表示命令成功，`Err(value)` 表示命令失败（与 Tauri IPC 的
 /// 成功/失败语义一一对应）。
+///
+/// 这是**兼容入口**（无请求头、参数只能是 JSON）。服务端走
+/// [`invoke_with_headers`]，它额外支持原始字节参数、请求头透传，
+/// 以及二进制响应。
 pub(crate) async fn invoke<R: Runtime>(
     context: &BridgeContext<R>,
     cmd: &str,
@@ -98,16 +147,47 @@ pub(crate) async fn invoke<R: Runtime>(
             }
             Ok(Value::Null)
         }
-        _ => dispatch_ipc(context, cmd, args).await,
+        _ => {
+            match dispatch_ipc(context, cmd, InvokeArgs::Json(args), &HeaderMap::new()).await? {
+                InvokeOutcome::Json(value) => Ok(value),
+                // 兼容入口没有 `encoding` 标记，只能给出一个字符串。
+                // 需要完整语义（base64 信封）请用 [`invoke_with_headers`]。
+                InvokeOutcome::Raw(bytes) => {
+                    Ok(Value::String(String::from_utf8_lossy(&bytes).to_string()))
+                }
+            }
+        }
     }
+}
+
+/// 执行一次来自浏览器的调用（支持原始字节参数与请求头透传）。
+///
+/// 事件命令仍然走桥自己的注册表（参数只能是 JSON）。
+pub(crate) async fn invoke_with_headers<R: Runtime>(
+    context: &BridgeContext<R>,
+    cmd: &str,
+    args: InvokeArgs,
+    client_id: &str,
+    headers: &HeaderMap,
+) -> Result<InvokeOutcome, Value> {
+    if cmd == EVENT_LISTEN_CMD || cmd == EVENT_UNLISTEN_CMD {
+        let json = args
+            .into_json()
+            .ok_or_else(|| Value::String("事件命令不支持原始字节参数".to_string()))?;
+        return invoke(context, cmd, json, client_id)
+            .await
+            .map(InvokeOutcome::Json);
+    }
+    dispatch_ipc(context, cmd, args, headers).await
 }
 
 /// 合成一条 IPC 消息并投喂给应用自身的命令处理器。
 async fn dispatch_ipc<R: Runtime>(
     context: &BridgeContext<R>,
     cmd: &str,
-    args: Value,
-) -> Result<Value, Value> {
+    args: InvokeArgs,
+    headers: &HeaderMap,
+) -> Result<InvokeOutcome, Value> {
     let invoke_key = context
         .invoke_key
         .clone()
@@ -136,8 +216,11 @@ async fn dispatch_ipc<R: Runtime>(
         callback: CallbackFn(1),
         error: CallbackFn(2),
         url,
-        body: InvokeBody::Json(args),
-        headers: Default::default(),
+        body: match args {
+            InvokeArgs::Json(value) => InvokeBody::Json(value),
+            InvokeArgs::Raw(bytes) => InvokeBody::Raw(bytes),
+        },
+        headers: headers.clone(),
         invoke_key,
     };
 
@@ -149,28 +232,88 @@ async fn dispatch_ipc<R: Runtime>(
     );
 
     match tokio::time::timeout(context.timeout, receiver).await {
-        Ok(Ok(InvokeResponse::Ok(body))) => Ok(response_body_to_value(body)),
+        Ok(Ok(InvokeResponse::Ok(body))) => Ok(response_body_to_outcome(body)),
         Ok(Ok(InvokeResponse::Err(error))) => Err(error.0),
         Ok(Err(_)) => Err(Value::String("IPC 响应通道已关闭".to_string())),
         Err(_) => Err(Value::String(format!("命令 `{cmd}` 执行超时"))),
     }
 }
 
-/// IPC 响应体 → JSON 值。
-fn response_body_to_value(body: InvokeResponseBody) -> Value {
+/// IPC 响应体 → 调用结果。
+///
+/// `InvokeResponseBody::Raw` 是二进制响应，不能直接塞进 JSON：
+/// 交给调用方包成 `{ data: <base64>, encoding: "base64" }` 信封。
+fn response_body_to_outcome(body: InvokeResponseBody) -> InvokeOutcome {
     match body {
-        InvokeResponseBody::Json(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
-        InvokeResponseBody::Raw(bytes) => {
-            Value::String(String::from_utf8_lossy(&bytes).to_string())
+        InvokeResponseBody::Json(text) => {
+            InvokeOutcome::Json(serde_json::from_str(&text).unwrap_or(Value::Null))
+        }
+        InvokeResponseBody::Raw(bytes) => InvokeOutcome::Raw(bytes),
+    }
+}
+
+/// 校验浏览器透传的请求头（协议契约：非法 → 400）。
+///
+/// 键必须匹配 `^[A-Za-z0-9-]+$`，值不得含 CR/LF（否则可以注入响应头）。
+pub(crate) fn validate_headers(headers: &HashMap<String, String>) -> Result<(), String> {
+    for (name, value) in headers {
+        if !is_valid_header_name(name) {
+            return Err(format!("非法请求头名: {name}"));
+        }
+        if !is_valid_header_value(value) {
+            return Err(format!("请求头 `{name}` 的值含有非法字符"));
         }
     }
+    Ok(())
+}
+
+/// 把浏览器透传的请求头转成 `InvokeRequest` 需要的头表（非法项跳过）。
+///
+/// 这里的「跳过」是第二道防线——服务端已经用 [`validate_headers`] 拒绝过非法项，
+/// 但 [`invoke_with_headers`] 也可能被其它调用方直接使用。
+pub(crate) fn sanitize_headers(headers: &HashMap<String, String>) -> HeaderMap {
+    let mut map = HeaderMap::new();
+    for (name, value) in headers {
+        if !is_valid_header_name(name) || !is_valid_header_value(value) {
+            log::debug!("[web-dev-bridge] 跳过非法请求头: {name}");
+            continue;
+        }
+        match (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            (Ok(key), Ok(value)) => {
+                map.insert(key, value);
+            }
+            _ => {
+                log::debug!("[web-dev-bridge] 跳过无法解析的请求头: {name}");
+            }
+        }
+    }
+    map
+}
+
+/// 头名是否合法：`^[A-Za-z0-9-]+$`。
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// 头值是否合法：不得含 CR/LF。
+fn is_valid_header_value(value: &str) -> bool {
+    !value.contains('\r') && !value.contains('\n')
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{response_body_to_value, BridgeContext};
+    use super::{
+        response_body_to_outcome, sanitize_headers, validate_headers, BridgeContext, InvokeOutcome,
+    };
     use crate::events::EventRegistry;
     use serde_json::json;
+    use std::collections::HashMap;
     use std::time::Duration;
     use tauri::ipc::InvokeResponseBody;
     use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
@@ -198,6 +341,10 @@ mod tests {
             invoke_key: None,
             webview_label: "main".to_string(),
             timeout: Duration::from_secs(1),
+            token: "a".repeat(64),
+            require_token: true,
+            started_at: 0,
+            app_id: "com.example.app".to_string(),
         }
     }
 
@@ -281,15 +428,57 @@ mod tests {
     #[test]
     fn parses_json_response_body() {
         let body = InvokeResponseBody::Json("{\"ok\":true}".to_string());
-        assert_eq!(
-            response_body_to_value(body),
-            serde_json::json!({ "ok": true })
-        );
+        assert!(matches!(
+            response_body_to_outcome(body),
+            InvokeOutcome::Json(value) if value == json!({ "ok": true })
+        ));
     }
 
     #[test]
     fn falls_back_to_null_for_invalid_json_body() {
         let body = InvokeResponseBody::Json("not json".to_string());
-        assert!(response_body_to_value(body).is_null());
+        assert!(matches!(
+            response_body_to_outcome(body),
+            InvokeOutcome::Json(value) if value.is_null()
+        ));
+    }
+
+    #[test]
+    fn keeps_raw_response_body_as_bytes() {
+        let body = InvokeResponseBody::Raw(vec![1, 2, 3]);
+        assert!(matches!(
+            response_body_to_outcome(body),
+            InvokeOutcome::Raw(bytes) if bytes == vec![1, 2, 3]
+        ));
+    }
+
+    #[test]
+    fn validates_passthrough_headers() {
+        let mut headers = HashMap::new();
+        headers.insert("X-Foo".to_string(), "bar".to_string());
+        assert!(validate_headers(&headers).is_ok());
+
+        headers.insert("X Bad".to_string(), "bar".to_string());
+        assert!(validate_headers(&headers).is_err());
+
+        let mut headers = HashMap::new();
+        headers.insert("X-Foo".to_string(), "bar\r\nX-Evil: 1".to_string());
+        assert!(validate_headers(&headers).is_err());
+    }
+
+    #[test]
+    fn sanitize_headers_skips_invalid_entries() {
+        let mut headers = HashMap::new();
+        headers.insert("X-Good".to_string(), "value".to_string());
+        headers.insert("X-Bad Name".to_string(), "value".to_string());
+        headers.insert("X-Injected".to_string(), "value\r\nX-Evil: 1".to_string());
+
+        let map = sanitize_headers(&headers);
+        assert_eq!(
+            map.get("x-good").and_then(|value| value.to_str().ok()),
+            Some("value")
+        );
+        assert!(map.get("x-bad name").is_none());
+        assert!(map.get("x-injected").is_none());
     }
 }

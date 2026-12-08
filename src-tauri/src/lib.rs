@@ -28,6 +28,20 @@
 //! 因为走的是应用**自己的**命令处理器，浏览器里的每一次点击都等价于在桌面窗口里点击：
 //! 切换节点会真的切换内核、写入配置会真的落库。
 //!
+//! ## 安全模型
+//!
+//! 桥只监听 `127.0.0.1`，但**本机上的任意网页**都能向它发请求（CORS 只能限制*读取*
+//! 响应，不能限制*发送*请求）。因此桥自己做三层校验：
+//!
+//! 1. `Host` 头必须是 `127.0.0.1:{port}` / `localhost:{port}` / `[::1]:{port}`
+//!    （挡 DNS rebinding）；
+//! 2. `Origin` 头必须在允许列表内（挡恶意网页）；
+//! 3. 除 `GET /health` 与 `OPTIONS` 外必须带 `X-Bridge-Token`
+//!    （挡本机上的其它进程）。
+//!
+//! 令牌每次启动重新生成，写在描述文件里（Unix 权限 `0600`）。
+//! 调试时可以用 [`Builder::require_token`] 把它关掉——**只在完全信任的环境里这么做**。
+//!
 //! ## 用法
 //!
 //! ```rust,ignore
@@ -52,20 +66,28 @@
 //!
 //! 在 Tauri 环境下 `installWebDevBridge()` 是**空操作**，不会影响桌面端行为。
 
+mod auth;
+mod descriptor;
 mod dispatch;
+mod error;
 mod events;
+mod http;
 mod server;
 
-use std::path::PathBuf;
-use std::time::Duration;
+pub use error::BridgeError;
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value as JsonValue;
 use tauri::plugin::Plugin;
-use tauri::{App, AppHandle, Manager, Wry};
+use tauri::{App, AppHandle, Manager, RunEvent, Wry};
 
 /// 描述文件名（写入系统临时目录）。
 ///
-/// 浏览器侧需要知道桥监听在哪个端口。Rust 侧把 `{ port, pid, url }` 写进
+/// 浏览器侧需要知道桥监听在哪个端口。Rust 侧把
+/// `{ port, pid, url, token, app, startedAt }` 写进
 /// `<temp_dir>/tauri-web-dev-bridge.json`，前端通过同源的 vite 中间件读取该文件，
 /// 从而**零配置**发现端口（端口可以是系统随机分配的）。
 pub const DESCRIPTOR_FILE_NAME: &str = "tauri-web-dev-bridge.json";
@@ -85,6 +107,7 @@ pub struct BridgeConfig {
     pub(crate) descriptor_path: Option<PathBuf>,
     pub(crate) webview_label: String,
     pub(crate) timeout: Duration,
+    pub(crate) require_token: bool,
 }
 
 impl Default for BridgeConfig {
@@ -96,7 +119,49 @@ impl Default for BridgeConfig {
             descriptor_path: None,
             webview_label: "main".to_string(),
             timeout: DEFAULT_TIMEOUT,
+            require_token: true,
         }
+    }
+}
+
+impl BridgeConfig {
+    /// 监听端口（`0` 表示由系统分配）。
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// 桥是否启用。
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// 允许的跨域来源（`*` 表示不限制）。
+    pub fn allow_origin(&self) -> &str {
+        &self.allow_origin
+    }
+
+    /// 显式指定的描述文件路径。
+    ///
+    /// `None` 表示使用默认路径（系统临时目录）；注意环境变量
+    /// `WEB_DEV_BRIDGE_DESCRIPTOR` 的优先级**更高**，实际生效的路径见
+    /// [`BridgeHandle::descriptor_path`]。
+    pub fn descriptor_path(&self) -> Option<&Path> {
+        self.descriptor_path.as_deref()
+    }
+
+    /// 承载 IPC 的 webview 标签。
+    pub fn webview_label(&self) -> &str {
+        &self.webview_label
+    }
+
+    /// 单次 IPC 调用超时。
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// 是否要求携带鉴权令牌（默认 `true`）。
+    pub fn require_token(&self) -> bool {
+        self.require_token
     }
 }
 
@@ -104,6 +169,24 @@ impl Default for BridgeConfig {
 pub struct BridgeState {
     pub(crate) config: BridgeConfig,
     pub(crate) app: AppHandle<Wry>,
+    /// 进程启动时刻（Unix 毫秒）。
+    ///
+    /// 在插件 `initialize` 阶段采集——那是应用生命周期里最早的时刻，
+    /// 比 `setup` 钩子里的 `start()` 更接近「进程启动时刻」。
+    pub(crate) started_at: u64,
+}
+
+/// 桥启动后的句柄（由 [`start`] 返回，并通过 `app.manage` 登记）。
+#[derive(Debug, Clone)]
+pub struct BridgeHandle {
+    /// 桥**实际**监听的端口（配置端口被占用时可能是系统随机分配的）。
+    pub port: u16,
+    /// 桥的基地址。
+    pub url: String,
+    /// 本次启动的鉴权令牌（64 位小写十六进制）。
+    pub token: String,
+    /// 描述文件的实际路径。
+    pub descriptor_path: PathBuf,
 }
 
 /// `tauri-plugin-web-dev-bridge` 的构建器。
@@ -117,9 +200,10 @@ impl Builder {
     ///
     /// 默认行为：
     /// - 仅在 debug 构建（`cfg!(debug_assertions)`）下启用，release 构建自动跳过；
-    /// - 监听 `127.0.0.1` 的随机端口；
+    /// - 监听 `127.0.0.1` 的 `6222` 端口（被占用时退化为随机端口）；
     /// - 允许任意来源（服务仅本机可达的 dev 工具）；
-    /// - 目标 webview 为 `main`。
+    /// - 目标 webview 为 `main`；
+    /// - **要求携带鉴权令牌**。
     pub fn new() -> Self {
         Self::default()
     }
@@ -143,6 +227,8 @@ impl Builder {
     }
 
     /// 指定描述文件写入路径。默认写入系统临时目录。
+    ///
+    /// 环境变量 `WEB_DEV_BRIDGE_DESCRIPTOR` 的优先级更高。
     pub fn descriptor_path(mut self, path: PathBuf) -> Self {
         self.config.descriptor_path = Some(path);
         self
@@ -157,6 +243,15 @@ impl Builder {
     /// 设置单次 IPC 调用超时。
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.config.timeout = timeout;
+        self
+    }
+
+    /// 设置是否要求携带鉴权令牌（默认 `true`）。
+    ///
+    /// 关掉之后，任何能访问 `127.0.0.1:{port}` 的进程都能调用应用命令——
+    /// **只在完全信任本机环境时**（例如 CI 里的隔离容器）这么做。
+    pub fn require_token(mut self, require_token: bool) -> Self {
+        self.config.require_token = require_token;
         self
     }
 
@@ -198,8 +293,87 @@ impl Plugin<Wry> for WebDevBridge {
         app.manage(BridgeState {
             config: self.config.clone(),
             app: app.clone(),
+            started_at: now_millis(),
         });
         Ok(())
+    }
+
+    /// 应用退出时删除描述文件。
+    ///
+    /// 描述文件里有令牌，留着会让下一次运行的浏览器读到**过期**的令牌与端口。
+    fn on_event(&mut self, app: &AppHandle<Wry>, event: &RunEvent) {
+        if matches!(event, RunEvent::Exit) {
+            remove_descriptor_on_exit(app);
+        }
+    }
+}
+
+/// 应用退出时删除描述文件。
+///
+/// 抽成泛型函数是为了能用 `tauri::test` 的 `MockRuntime` 测它。
+fn remove_descriptor_on_exit<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(handle) = app.try_state::<BridgeHandle>() {
+        descriptor::remove(&handle.descriptor_path);
+    }
+}
+
+/// `start()` 的前置判定结果。
+#[derive(Debug, PartialEq, Eq)]
+enum StartDecision {
+    /// 配置为禁用：`start()` 返回 `Ok(None)`。
+    Disabled,
+    /// 正常启动。
+    Start,
+}
+
+/// 判定 `start()` 该做什么（抽成纯函数以便单测）。
+fn decide_start(
+    config: &BridgeConfig,
+    plugin_registered: bool,
+    already_started: bool,
+) -> Result<StartDecision, BridgeError> {
+    if !plugin_registered {
+        return Err(BridgeError::PluginNotRegistered);
+    }
+    if already_started {
+        return Err(BridgeError::AlreadyStarted);
+    }
+    if !config.enabled {
+        return Ok(StartDecision::Disabled);
+    }
+    Ok(StartDecision::Start)
+}
+
+/// 应用标识：优先用 `app.config().identifier`，取不到时退回包名。
+fn resolve_app_id(identifier: String, package_name: String) -> String {
+    if identifier.trim().is_empty() {
+        package_name
+    } else {
+        identifier
+    }
+}
+
+/// 当前时刻（Unix 毫秒）。
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+/// 同步绑定监听套接字。
+///
+/// 优先使用配置的端口；端口被占用时退化为系统随机端口，
+/// 此时前端只能通过描述文件发现（描述文件里写的是实际端口）。
+fn bind_listener(port: u16) -> Result<std::net::TcpListener, std::io::Error> {
+    let preferred = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    match std::net::TcpListener::bind(preferred) {
+        Ok(listener) => Ok(listener),
+        Err(error) if port != 0 => {
+            log::warn!("[web-dev-bridge] 端口 {port} 不可用（{error}），改用随机端口");
+            std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -224,22 +398,90 @@ impl Plugin<Wry> for WebDevBridge {
 /// - `App<Wry>::invoke_key()` 是构造 IPC 消息的必备参数，而 Tauri 只在**桌面运行时**
 ///   的 `App` 上公开它（`AppHandle` 上没有）；
 /// - 应用 `setup` 钩子执行时窗口与 webview 已创建完毕。
-pub fn start(app: &mut App<Wry>) -> Result<(), Box<dyn std::error::Error>> {
-    let (config, handle) = match app.try_state::<BridgeState>() {
-        Some(state) => (state.config.clone(), state.app.clone()),
-        None => {
-            tracing::warn!(
-                "[web-dev-bridge] 未检测到插件实例，使用默认配置启动（请确认已通过 .plugin(...) 注册）"
-            );
-            (BridgeConfig::default(), app.handle().clone())
-        }
-    };
+///
+/// 返回值：
+/// - `Ok(None)`：桥被禁用（`Builder::enabled(false)`）；
+/// - `Ok(Some(handle))`：启动成功，`handle` 里是端口、地址、令牌与描述文件路径；
+/// - `Err(error)`：插件未注册、重复启动、端口绑定失败或描述文件写入失败。
+pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
+    let state = app.try_state::<BridgeState>();
+    let already_started = app.try_state::<BridgeHandle>().is_some();
+    let config = state
+        .as_ref()
+        .map(|state| state.config.clone())
+        .unwrap_or_default();
 
-    if !config.enabled {
-        tracing::info!("[web-dev-bridge] 已禁用：浏览器无法直连真实后端");
-        return Ok(());
+    match decide_start(&config, state.is_some(), already_started) {
+        Ok(StartDecision::Disabled) => {
+            log::info!("[web-dev-bridge] 已禁用：浏览器无法直连真实后端");
+            return Ok(None);
+        }
+        Ok(StartDecision::Start) => {}
+        Err(error) => {
+            // 启动失败额外走 stderr：宿主应用未必装了日志 subscriber。
+            eprintln!("[web-dev-bridge] 启动失败: {error}");
+            return Err(error);
+        }
     }
 
+    let state = state.expect("已确认插件已注册");
+    let handle = state.app.clone();
+    let app_id = resolve_app_id(
+        app.config().identifier.clone(),
+        app.package_info().name.clone(),
+    );
+    let started_at = state.started_at;
+
+    // 1. 同步绑定监听套接字：绑定失败必须在这里报错，
+    //    不能拖到后台任务里才失败（那时应用已经带着一个死桥跑起来了）。
+    let listener = match bind_listener(config.port) {
+        Ok(listener) => listener,
+        Err(source) => {
+            let error = BridgeError::Bind {
+                port: config.port,
+                source,
+            };
+            eprintln!("[web-dev-bridge] 启动失败: {error}");
+            return Err(error);
+        }
+    };
+    if let Err(source) = listener.set_nonblocking(true) {
+        let error = BridgeError::Bind {
+            port: config.port,
+            source,
+        };
+        eprintln!("[web-dev-bridge] 启动失败: {error}");
+        return Err(error);
+    }
+    let port = listener
+        .local_addr()
+        .map(|address| address.port())
+        .unwrap_or(config.port);
+    let url = format!("http://127.0.0.1:{port}");
+
+    // 2. 生成令牌：每次启动都换，旧令牌立刻失效。
+    let token = auth::generate_token();
+
+    // 3. 写描述文件（原子写 + 0600）：浏览器靠它发现端口与令牌。
+    let descriptor_path = descriptor::descriptor_path(&config);
+    let descriptor = descriptor::Descriptor {
+        port,
+        pid: std::process::id(),
+        url: url.clone(),
+        token: token.clone(),
+        app: app_id.clone(),
+        started_at,
+    };
+    if let Err(reason) = descriptor::write(&descriptor_path, &descriptor) {
+        let error = BridgeError::Descriptor {
+            path: descriptor_path.clone(),
+            source: std::io::Error::other(reason),
+        };
+        eprintln!("[web-dev-bridge] 启动失败: {error}");
+        return Err(error);
+    }
+
+    // 4. 组装运行时上下文。
     let context = dispatch::BridgeContext {
         app: handle,
         events: events::EventRegistry::new(app.handle().clone()),
@@ -249,13 +491,164 @@ pub fn start(app: &mut App<Wry>) -> Result<(), Box<dyn std::error::Error>> {
         invoke_key: Some(app.invoke_key().to_string()),
         webview_label: config.webview_label.clone(),
         timeout: config.timeout,
+        token: token.clone(),
+        require_token: config.require_token,
+        started_at,
+        app_id,
     };
 
+    // 5. 登记句柄：重复 `start()` 会被上面的 `already_started` 挡住。
+    let bridge_handle = BridgeHandle {
+        port,
+        url: url.clone(),
+        token: token.clone(),
+        descriptor_path: descriptor_path.clone(),
+    };
+    app.manage(bridge_handle.clone());
+
+    // 6. 后台 accept 循环。
     tauri::async_runtime::spawn(async move {
-        if let Err(error) = server::run(config, context).await {
-            tracing::error!("[web-dev-bridge] 启动失败: {error}");
-        }
+        // `from_std` 需要运行时的 IO 驱动，必须在异步上下文里做。
+        let listener = match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                log::error!("[web-dev-bridge] 转换为异步监听器失败: {error}");
+                return;
+            }
+        };
+        server::run(listener, config, context).await;
     });
 
-    Ok(())
+    log::info!("[web-dev-bridge] 已启动 → {url}（POST /invoke、GET /events、GET /health）");
+    log::info!("[web-dev-bridge] 描述文件: {}", descriptor_path.display());
+
+    Ok(Some(bridge_handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        decide_start, remove_descriptor_on_exit, resolve_app_id, BridgeConfig, BridgeError,
+        BridgeHandle, Builder, StartDecision, DEFAULT_PORT,
+    };
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use tauri::test::{mock_builder, mock_context, noop_assets};
+    use tauri::Manager;
+
+    #[test]
+    fn start_decision_requires_a_registered_plugin() {
+        let error =
+            decide_start(&BridgeConfig::default(), false, false).expect_err("未注册插件时必须失败");
+        assert!(matches!(error, BridgeError::PluginNotRegistered));
+    }
+
+    #[test]
+    fn start_decision_rejects_a_second_start() {
+        let error =
+            decide_start(&BridgeConfig::default(), true, true).expect_err("重复启动必须失败");
+        assert!(matches!(error, BridgeError::AlreadyStarted));
+    }
+
+    #[test]
+    fn start_decision_is_disabled_when_config_says_so() {
+        let config = BridgeConfig {
+            enabled: false,
+            ..BridgeConfig::default()
+        };
+        assert_eq!(
+            decide_start(&config, true, false).expect("禁用不是错误"),
+            StartDecision::Disabled
+        );
+    }
+
+    #[test]
+    fn start_decision_starts_when_enabled() {
+        let config = BridgeConfig {
+            enabled: true,
+            ..BridgeConfig::default()
+        };
+        assert_eq!(
+            decide_start(&config, true, false).expect("不应失败"),
+            StartDecision::Start
+        );
+    }
+
+    #[test]
+    fn builder_exposes_every_option_through_the_config_getters() {
+        let config = Builder::new()
+            .port(1234)
+            .enabled(true)
+            .allow_origin("http://localhost:5173")
+            .descriptor_path(PathBuf::from("/tmp/bridge.json"))
+            .webview_label("dev")
+            .timeout(Duration::from_secs(5))
+            .require_token(false)
+            .build()
+            .config()
+            .clone();
+
+        assert_eq!(config.port(), 1234);
+        assert!(config.enabled());
+        assert_eq!(config.allow_origin(), "http://localhost:5173");
+        assert_eq!(
+            config.descriptor_path(),
+            Some(PathBuf::from("/tmp/bridge.json").as_path())
+        );
+        assert_eq!(config.webview_label(), "dev");
+        assert_eq!(config.timeout(), Duration::from_secs(5));
+        assert!(!config.require_token());
+    }
+
+    #[test]
+    fn token_is_required_by_default() {
+        assert!(BridgeConfig::default().require_token());
+        assert!(Builder::new().build().config().require_token());
+    }
+
+    #[test]
+    fn default_config_uses_the_documented_port() {
+        assert_eq!(BridgeConfig::default().port(), DEFAULT_PORT);
+        assert_eq!(BridgeConfig::default().webview_label(), "main");
+        assert_eq!(BridgeConfig::default().allow_origin(), "*");
+    }
+
+    #[test]
+    fn app_id_falls_back_to_the_package_name() {
+        assert_eq!(
+            resolve_app_id("com.example.app".to_string(), "example".to_string()),
+            "com.example.app"
+        );
+        assert_eq!(
+            resolve_app_id(String::new(), "example".to_string()),
+            "example"
+        );
+        assert_eq!(
+            resolve_app_id("   ".to_string(), "example".to_string()),
+            "example"
+        );
+    }
+
+    #[test]
+    fn exit_removes_the_descriptor_file() {
+        let app = mock_builder()
+            .build(mock_context(noop_assets()))
+            .expect("构建 mock 应用");
+
+        let dir = std::env::temp_dir().join("web-dev-bridge-test-exit");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let path = dir.join("bridge.json");
+        std::fs::write(&path, "{}").expect("写入描述文件");
+
+        app.manage(BridgeHandle {
+            port: 6222,
+            url: "http://127.0.0.1:6222".to_string(),
+            token: "a".repeat(64),
+            descriptor_path: path.clone(),
+        });
+
+        remove_descriptor_on_exit(app.handle());
+        assert!(!path.exists());
+    }
 }
