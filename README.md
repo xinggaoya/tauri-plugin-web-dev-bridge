@@ -255,7 +255,7 @@ handle.dispose()     // 拆除 shim（主要用于测试）
 
 ```bash
 # 描述文件路径（环境变量优先）
-DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-$TMPDIR/tauri-web-dev-bridge.json}"
+DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 
 # 取地址与令牌
 URL=$(jq -r .url "$DESC")

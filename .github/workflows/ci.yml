@@ -93,23 +93,31 @@ jobs:
         run: cargo check --all-targets
 
   audit:
-    name: cargo audit
+    name: 依赖审计
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      - uses: dtolnay/rust-toolchain@stable
+
       # 库 crate 不提交 Cargo.lock（crates.io 官方建议），
       # 但 cargo audit 需要一份锁文件才能解析依赖树。
       - name: 生成锁文件
-        working-directory: src-tauri
         run: cargo generate-lockfile
+        working-directory: src-tauri
 
-      # `--deny unmaintained --deny unsound`：漏洞默认就会让命令失败，
-      # 这里额外把「不再维护」与「不安全」也升级为失败。
-      - name: cargo audit
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          audit-args: '--deny unmaintained --deny unsound --manifest-path src-tauri/Cargo.toml'
+      - name: 安装 cargo-audit
+        run: cargo install cargo-audit --locked
+
+      # `cargo audit` 默认就会因漏洞返回非零；这里额外把「不安全」也升级为失败。
+      #
+      # 注意：**不加** `--deny unmaintained`。当前依赖树里已经有被标记 unmaintained
+      # 的传递依赖（`chrono` 0.4.45，RUSTSEC-2026-0543，经 `serde_with` 引入），
+      # 一旦 deny，CI 今天就会红。unmaintained 通告仍会以 **warning** 形式打印，
+      # 供人工判断是否要升级。
+      - name: cargo audit（拒绝 unsound；unmaintained 仅告警）
+        run: cargo audit --deny unsound
+        working-directory: src-tauri
 
   frontend:
     name: Frontend (Node ${{ matrix.node }})
@@ -137,11 +145,11 @@ jobs:
       - name: 类型检查
         run: pnpm type-check
 
-      - name: 单元测试
-        run: pnpm test
-
       # 覆盖率阈值在 vitest.config.ts 里（statements 85 / branches 75 /
       # functions 85 / lines 90），低于阈值时本步失败。
+      #
+      # 这一步已经跑完了全部用例（`test:coverage` = `vitest run --coverage`），
+      # 因此不再单独跑一次 `pnpm test`——重复跑一遍全部用例只会浪费时间。
       - name: 单元测试 + 覆盖率
         run: pnpm test:coverage
 

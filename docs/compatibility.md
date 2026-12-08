@@ -15,7 +15,7 @@ MSRV（最低支持 Rust 版本）的来历、已知不支持项与替代方案�
 | 项 | 版本 | 验证方式 |
 | --- | --- | --- |
 | Tauri（Rust 侧） | **2.13.0** | `Cargo.toml` 写 `tauri = "2.10"`，本地 `Cargo.lock` 实际解析到 `2.13.0`；`cargo test` / `cargo clippy` / `cargo +1.92 check` 全部通过 |
-| Rust（当前开发机） | 1.99.1 | `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全绿（132 个测试） |
+| Rust（当前开发机） | 1.99.1 | `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 全绿（140 个测试） |
 | Rust（MSRV） | **1.92.0** | `rustup toolchain install 1.92` + `cargo +1.92 check --offline --all-targets` 通过（见 [§2](#2-msrv)） |
 | Rust 编译目标 | `x86_64-pc-windows-msvc` | 本地开发机实测；CI 另跑 `ubuntu-latest` / `macos-latest` / `windows-latest` |
 
@@ -30,7 +30,7 @@ MSRV（最低支持 Rust 版本）的来历、已知不支持项与替代方案�
 | Node.js | **20 / 22** | CI 的 `frontend` job 在 Node 20 与 22 上各跑一遍完整前端检查 |
 | pnpm | **10**（`packageManager` 固定）/ **12** | `package.json` 的 `packageManager` 固定为 `pnpm@10`；本地开发机用 pnpm 12.21.0 跑通全部前端检查 |
 | TypeScript | ~6.0 | `pnpm type-check`（`tsc --noEmit`）通过 |
-| Vitest | ^5.0 | `pnpm test`（93 个用例）/ `pnpm test:coverage` 通过 |
+| Vitest | ^5.0 | `pnpm test`（103 个用例）/ `pnpm test:coverage` 通过 |
 | Vite（peer） | `^5 \|\| ^6 \|\| ^7 \|\| ^8` | `peerDependencies`（optional） |
 | 浏览器 | 任何支持 `fetch` / `AbortController` / `sessionStorage` 的现代浏览器 | – |
 
@@ -118,7 +118,9 @@ Common-Controls v6 应用清单**。
 它只作用于**本 crate 自己的**编译目标。`build.rs` 也没有引入任何 build-dependencies。
 
 因此：**依赖本插件的应用不会**被塞进这份清单，也**不会**因此多出任何链接参数。
-副作用仅限于本仓库自己的测试二进制（以及本 crate 的 cdylib/staticlib 上多嵌一份无害的清单资源）。
+副作用仅限于**本 crate 自己的测试可执行文件**（`cargo test` 编译出来的那几个）。
+本插件的 `crate-type` 是 `["rlib"]`（见 [§5](#5-版本与发布节奏)），不产出 `cdylib` / `staticlib`，
+因此**不存在**「给 cdylib/staticlib 多嵌一份清单资源」这回事。
 
 ---
 

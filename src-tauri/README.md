@@ -35,7 +35,7 @@ v0.2 起，桥**默认要求** `X-Bridge-Token`（除 `GET /health` 与 `OPTIONS
 用 `curl` 调试时**先从描述文件取令牌**：
 
 ```bash
-DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-$TMPDIR/tauri-web-dev-bridge.json}"
+DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 URL=$(jq -r .url "$DESC")
 TOKEN=$(jq -r .token "$DESC")
 curl -H "X-Bridge-Token: $TOKEN" "$URL/health"

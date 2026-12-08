@@ -11,8 +11,14 @@ permissions:
 jobs:
   # 打 tag 之前先确认：tag 里的版本号与两处版本声明**完全一致**。
   # 不一致就发布，会出现「npm 是 0.2.0、crates.io 是 0.1.0」这种没法回滚的局面。
+  #
+  # 只在 **tag 引用**下跑：`workflow_dispatch` 从分支触发时 `github.ref_name`
+  # 是分支名（如 `main`），拿它跟版本号比必然失败。
+  # 跳过本 job 时，依赖它的两个发布 job（`needs: check-version`）也会一并跳过——
+  # 手动触发只用来跑校验 / 演练，不会真的发布。
   check-version:
     name: 校验版本一致性
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +55,7 @@ jobs:
   publish-crate:
     name: 发布到 crates.io
     runs-on: ubuntu-latest
+    # `check-version` 在非 tag 引用下会被跳过 → 本 job 一并跳过（不发布）。
     needs: check-version
     steps:
       # 注意：job 级的 `if` 不支持 `secrets` context（可用的是 github/needs/vars/inputs），
@@ -96,6 +103,7 @@ jobs:
   publish-npm:
     name: 发布到 npm
     runs-on: ubuntu-latest
+    # `check-version` 在非 tag 引用下会被跳过 → 本 job 一并跳过（不发布）。
     needs: check-version
     # --provenance 需要 OIDC：id-token 用来向 npm 证明「这次发布是这条流水线做的」。
     permissions:

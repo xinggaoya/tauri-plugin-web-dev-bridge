@@ -201,7 +201,7 @@ written atomically, removed when the app exits). So `curl` must **fetch the toke
 
 ```bash
 # Descriptor path (env var wins)
-DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-$TMPDIR/tauri-web-dev-bridge.json}"
+DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 
 URL=$(jq -r .url "$DESC")
 TOKEN=$(jq -r .token "$DESC")

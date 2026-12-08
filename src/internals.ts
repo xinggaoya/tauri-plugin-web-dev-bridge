@@ -43,8 +43,13 @@ const U32_MAX = 0xffffffff
  *
  * **每个页面一份**：模块初始化时用 `Math.random()` 生成一次。
  * 不同页面的种子不同，因此兜底路径给出的 id 序列也不会相同。
+ *
+ * **恒 > 0**：种子为 0 时兜底序列会退化成 `0 ^ 1 = 1`、`0 ^ 2 = 2`……
+ * 也就是「每个页面从 1 开始递增」——正是本分配器要避免的老行为
+ * （多标签页会分配到相同 id，跨客户端错投）。
+ * `Math.random()` 取到 0 的概率约 2.3e-10，因此必须显式兜底。
  */
-const PAGE_SEED: number = Math.floor(Math.random() * 0x100000000) >>> 0
+const PAGE_SEED: number = Math.floor(Math.random() * 0xffffffff) >>> 0 || 1
 
 /**
  * callback id 分配器。

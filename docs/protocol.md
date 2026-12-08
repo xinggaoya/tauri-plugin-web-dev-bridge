@@ -338,7 +338,7 @@ Tauri 的 `Channel` 是「Rust → 前端」的单向推送通道。浏览器里
 ### 4.4 真实 webview 里的 Channel 数据形状
 
 Tauri 的 `Channel` 在真实 webview 里投递数据时，**`runCallback` 收到的参数永远是一个对象**
-（`tauri-2.13.0/src/ipc/channel.rs:297,304,328`）：
+（`tauri-2.13.0/src/ipc/channel.rs:299,304,319,330`）：
 
 | 场景 | `runCallback(id, …)` 收到的参数 |
 | --- | --- |
@@ -610,7 +610,7 @@ v0.2 的写法：
 
 ```bash
 # 描述文件路径（环境变量优先）
-DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-$TMPDIR/tauri-web-dev-bridge.json}"
+DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 
 # 取端口、地址与令牌
 PORT=$(jq -r .port "$DESC")
@@ -636,14 +636,17 @@ curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
 > **没有 `jq` 时**（Windows 上很常见）可以用 Node 取：
 >
 > ```bash
-> DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-$TEMP/tauri-web-dev-bridge.json}"
+> DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 > TOKEN=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token)" "$DESC")
 > PORT=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).port)" "$DESC")
 > URL="http://127.0.0.1:$PORT"
 > ```
 >
-> Windows 的 Git Bash 里临时目录是 `$TEMP`（macOS / Linux 是 `$TMPDIR`）；
-> 直接写死路径也可以：`$TEMP/tauri-web-dev-bridge.json`。
+> 临时目录的位置随平台而变：macOS 有 `$TMPDIR`，Windows 的 Git Bash 导出 `$TEMP`，
+> Linux 通常**两个都不设**。因此上面那条命令按
+> `$TMPDIR` → `$TEMP` → `/tmp` 的顺序依次回退，三个平台都能取到文件。
+> 直接写死路径也可以（按平台选一个）：`$TMPDIR/…`（macOS）、
+> `$TEMP/…`（Windows Git Bash）、`/tmp/…`（Linux）。
 
 ### 9.2 PowerShell
 

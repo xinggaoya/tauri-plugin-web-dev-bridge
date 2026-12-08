@@ -95,7 +95,7 @@ v0.2 的主题是**加固**：把桥从一个「本地玩具」变成一个**有
   令牌在描述文件里，需从那里取：
 
   ```bash
-  DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-$TMPDIR/tauri-web-dev-bridge.json}"
+  DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
   URL=$(jq -r .url "$DESC")
   TOKEN=$(jq -r .token "$DESC")
   curl -H "X-Bridge-Token: $TOKEN" "$URL/health"

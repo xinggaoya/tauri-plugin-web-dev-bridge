@@ -548,7 +548,7 @@ describe('callback id 分配', () => {
     expect([pageA.next(), pageA.next()]).not.toEqual([pageB.next(), pageB.next()])
   })
 
-  it('兜底路径下不同页面的 id 序列不相同', async () => {
+  it('兜底路径下不同页面的 id 序列不相同，且模块级种子恒 > 0', async () => {
     // 每个「页面」一份模块实例，模块初始化时各自生成随机种子。
     const random = vi.spyOn(Math, 'random').mockReturnValueOnce(0.1).mockReturnValueOnce(0.9)
 
@@ -556,7 +556,6 @@ describe('callback id 分配', () => {
     const pageA = await import('../internals')
     vi.resetModules()
     const pageB = await import('../internals')
-    random.mockRestore()
 
     const allocatorA = pageA.createCallbackIdAllocator({ random: () => null })
     const allocatorB = pageB.createCallbackIdAllocator({ random: () => null })
@@ -566,6 +565,23 @@ describe('callback id 分配', () => {
 
     expect(idsA).not.toEqual(idsB)
     expect(idsA[0]).not.toBe(idsB[0])
+
+    // 模块级种子必须恒 > 0：种子为 0 时兜底序列会退化成 1,2,3……
+    // （等于回到「每个页面从 1 开始递增」的老行为，多标签页会撞号）。
+    // 这里把 Math.random() 固定为 0，强制走种子最坏情况。
+    random.mockReturnValue(0)
+    vi.resetModules()
+    const pageC = await import('../internals')
+    random.mockRestore()
+
+    const allocatorC = pageC.createCallbackIdAllocator({ random: () => null })
+    const idsC = [allocatorC.next(), allocatorC.next(), allocatorC.next()]
+
+    idsC.forEach((id) => {
+      expect(id).toBeGreaterThan(0)
+      expect(id).toBeLessThanOrEqual(0xffffffff)
+    })
+    expect(idsC).not.toEqual([1, 2, 3])
   })
 
   it('callback id 可以放进 __CHANNEL__:<id> 形式的字符串里', () => {
