@@ -7,7 +7,7 @@
 | 组件 | 版本 | 说明 |
 | --- | --- | --- |
 | Rust | **MSRV 1.92+**（推荐 stable） | MSRV 跟随实际解析到的 tauri 版本（2.13.0 需 1.92），见 [docs/compatibility.md](./docs/compatibility.md) |
-| Node.js | **20+** | `package.json` 的 `engines.node` 就是 `>=20` |
+| Node.js | **22.22.2+**（或 24.15+） | `package.json` 的 `engines.node` 就是 `>=22.22.2`；依赖树（vitest 5 / jsdom 30 / undici 8）不再支持 Node 20 |
 | pnpm | **10**（`packageManager` 固定）/ 12 | 仓库用 `corepack enable` 起的 pnpm 10；pnpm 12 也实测可用 |
 
 ```bash

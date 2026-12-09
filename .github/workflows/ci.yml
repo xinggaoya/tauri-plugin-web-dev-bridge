@@ -125,7 +125,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node: [20, 22]
+        # 依赖树要求 Node >= 22.12（vitest）/ >= 22.22.2（jsdom），
+        # 因此 20 不在支持范围内（undici 8 在 Node 20 上直接崩）。
+        node: [22, 24]
     steps:
       - uses: actions/checkout@v4
 

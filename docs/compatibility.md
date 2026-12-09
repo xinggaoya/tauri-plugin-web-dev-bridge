@@ -27,7 +27,7 @@ MSRV（最低支持 Rust 版本）的来历、已知不支持项与替代方案�
 | 项 | 版本 | 验证方式 |
 | --- | --- | --- |
 | `@tauri-apps/api` | **v2**（任意 2.x） | shim 按官方 v2 的 `window.__TAURI_INTERNALS__` 形状实现：`invoke` / `transformCallback` / `unregisterCallback` / `runCallback` / `convertFileSrc` / `metadata` / `plugins` / `callbacks`，以及 `window.__TAURI_EVENT_PLUGIN_INTERNALS__.unregisterListener` |
-| Node.js | **20 / 22** | CI 的 `frontend` job 在 Node 20 与 22 上各跑一遍完整前端检查 |
+| Node.js | **22 / 24** | CI 的 `frontend` job 在 Node 22 与 24 上各跑一遍完整前端检查。依赖树要求 Node >= 22.22.2（vitest 5 要求 >= 22.12，jsdom 30 要求 >= 22.22.2），**不支持 Node 20**（undici 8 在 Node 20 上无法启动） |
 | pnpm | **10**（`packageManager` 固定）/ **12** | `package.json` 的 `packageManager` 固定为 `pnpm@10`；本地开发机用 pnpm 12.21.0 跑通全部前端检查 |
 | TypeScript | ~6.0 | `pnpm type-check`（`tsc --noEmit`）通过 |
 | Vitest | ^5.0 | `pnpm test`（103 个用例）/ `pnpm test:coverage` 通过 |
