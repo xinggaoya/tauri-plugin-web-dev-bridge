@@ -34,7 +34,7 @@ url = "2"
 # 二进制响应信封（base64）、日志（log，便于宿主接入 tauri-plugin-log）。
 getrandom = "0.3"
 thiserror = "2"
-base64 = "0.22"
+base64 = "0.23"
 log = "0.4"
 
 [features]
