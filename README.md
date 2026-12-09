@@ -19,6 +19,47 @@
 本插件在应用进程内架起一座**本地调试桥**，让浏览器能驱动**正在运行的**应用——
 而且拿到的是**真实数据**（真实数据库、真实内核查询、真实事件流），不是任何形式的前端 mock。
 
+## 最小可用示例（三步）
+
+**1. Rust：注册插件并启动桥**
+
+```rust
+// src-tauri/src/lib.rs
+tauri::Builder::default()
+    .plugin(tauri_plugin_web_dev_bridge::Builder::new().build())
+    .setup(|app| {
+        tauri_plugin_web_dev_bridge::start(app)?;
+        Ok(())
+    })
+    .run(tauri::generate_context!())
+```
+
+**2. 前端：挂载前装一行 shim**
+
+```ts
+// src/main.ts
+import { installWebDevBridge } from 'tauri-plugin-web-dev-bridge'
+
+installWebDevBridge()
+```
+
+**3. 跑起来**
+
+```bash
+pnpm tauri dev
+```
+
+然后用**普通浏览器**打开你的 vite dev server 地址（vite 默认 `http://localhost:5173`），
+页面就能像在桌面窗口里一样工作，并拿到真实数据。
+
+> **需要 vite 插件吗？** 默认**不需要**。
+> Rust 侧默认监听 `6222`，前端会兜底探测这个端口；
+> 只有当 `6222` **被占用**、Rust 侧退化为随机端口时，才需要在 `vite.config.ts` 里
+> 注册 `webDevBridgeVitePlugin()`（见[第 3 步](#3-让-dev-server-能发现桥的端口可选)）。
+>
+> **这一条以未开启令牌校验为前提** —— 开启 `require_token(true)` 后，前端需要描述文件里的令牌，
+> 而令牌只能通过 vite 发现路由拿到（或手动 `installWebDevBridge({ token })` 显式传入）。
+
 ## 它解决什么问题
 
 Tauri 应用的端逻辑只能通过 `window.__TAURI_INTERNALS__.invoke()` 触达后端。
@@ -130,18 +171,16 @@ npm i "git+https://github.com/xinggaoya/tauri-plugin-web-dev-bridge.git#v0.2.0"
 
 ## 用法
 
+> **最小路径 = 第 1 步 + 第 2 步 + 第 4 步。**
+> 第 3 步是**可选增强**，只在默认端口被占用时才需要。
+
 ### 1. 注册插件并在 `setup` 钩子里启动
 
 ```rust
 tauri::Builder::default()
     .plugin(tauri_plugin_web_dev_bridge::Builder::new().build())
     .setup(|app| {
-        // 桥需要 App<Wry> 才能取到 invoke_key（Tauri 仅在桌面运行时公开该 API），
-        // 因此启动动作放在应用自己的 setup 钩子里——此时窗口/webview 已创建完毕。
-        match tauri_plugin_web_dev_bridge::start(app)? {
-            None => log::info!("web-dev-bridge 已禁用"),
-            Some(handle) => log::info!("web-dev-bridge 已启动：{}", handle.url),
-        }
+        tauri_plugin_web_dev_bridge::start(app)?;
         Ok(())
     })
     .run(tauri::generate_context!())
@@ -155,11 +194,22 @@ tauri::Builder::default()
 `start()` 的返回类型是 `Result<Option<BridgeHandle>, BridgeError>`：
 
 - `Ok(None)`：桥被禁用（release 构建默认如此）；
-- `Ok(Some(handle))`：启动成功，`handle` 里有 `port` / `url` / `token` / `descriptor_path`；
+- `Ok(Some(handle))`：启动成功（`handle` 里有 `port` / `url` / `token` / `descriptor_path`）；
 - `Err(error)`：插件未注册 / 重复启动 / 端口绑定失败 / 描述文件写失败（四类）。
 
-> **v0.1.x 的写法 `start(app)?;` 仍然能编译**，但端口与令牌拿不到了。
-> 需要它们时请改成上面的 `match` 写法。
+**只有需要知道端口 / 地址时**，才改用 `if let` 形式：
+
+```rust
+.setup(|app| {
+    if let Some(handle) = tauri_plugin_web_dev_bridge::start(app)? {
+        log::info!("web-dev-bridge 已启动：{}（端口 {}）", handle.url, handle.port);
+    }
+    Ok(())
+})
+```
+
+> 端口与地址也会打在启动日志里（含一行可直接复制的 `curl` 示例），
+> 因此**绝大多数情况下不需要写这行**。
 
 ### 2. 前端挂载前安装 shim
 
@@ -172,13 +222,15 @@ installWebDevBridge() // 在 Tauri 环境下是空操作
 // ... 正常创建并挂载应用
 ```
 
-### 3. 让 dev server 能发现桥的端口
+### 3. 让 dev server 能发现桥的端口（可选）
 
-Rust 侧默认监听 `6222`，端口被占用时自动退化为随机端口。
-为了在随机端口下也能零配置发现，Rust 侧会把
+Rust 侧默认监听 `6222`，前端会**兜底探测**这个端口——
+因此**默认情况下这一步是多余的，不需要注册 vite 插件**。
+
+vite 插件**只在默认端口被占用时**才需要：Rust 侧此时退化为系统随机端口，
+前端只能靠「同源发现路由」拿到真实端口。为此 Rust 侧会把
 `{ port, pid, url, token, app, startedAt }` 写到
-`<系统临时目录>/tauri-web-dev-bridge.json`。
-
+`<系统临时目录>/tauri-web-dev-bridge.json`，
 vite 插件负责把这个文件以**同源 JSON** 暴露出来（没有跨域问题）：
 
 ```ts
@@ -193,13 +245,18 @@ export default defineConfig({
 前端会依次尝试：显式 `baseUrl`/`port` → 同源发现路由 → 兜底探测 `6222`。
 显式指定了 `port` 而探测失败时**不会回退**（避免把请求打到别的服务上）。
 
+> **不注册 vite 插件时会发生什么？**
+> 前端会跳过「同源发现路由」这一步，直接兜底探测 `6222`。
+> 桥拿到默认端口时一切正常；桥退化为随机端口时，浏览器会报
+> 「未找到调试桥」并提示你注册 `webDevBridgeVitePlugin()`。
+
 ### 4. 跑起来
 
 ```bash
 pnpm tauri dev      # 桌面应用 + vite dev server 一起起来
 ```
 
-然后用**普通浏览器**打开 vite 的地址（默认 `http://localhost:6221`），
+然后用**普通浏览器**打开你的 vite dev server 地址（vite 默认 `http://localhost:5173`），
 页面就能像在桌面窗口里一样工作，且拿到的是真实数据。
 
 ## API
@@ -221,20 +278,23 @@ pnpm tauri dev      # 桌面应用 + vite dev server 一起起来
 
 ### 前端：`installWebDevBridge(options?)`
 
-| 选项 | 默认值 | 说明 |
-| --- | --- | --- |
-| `baseUrl` | – | 显式指定桥的基地址 |
-| `port` | – | 显式指定桥的端口（探测失败**不回退**） |
-| `windowLabel` | `"main"` | `Window.getCurrent()` 返回的标签 |
-| `webviewLabel` | 同 `windowLabel` | 承载 IPC 的 webview 标签（`metadata.currentWebview.label`） |
-| `events` | `true` | 是否订阅事件流 |
-| `eventPollIntervalMs` | `1000` | 事件轮询间隔（毫秒） |
-| `discoveryRoute` | `/__tauri_dev_bridge__/info` | 同源发现路由 |
-| `fallbackPort` | `6222` | 兜底探测端口 |
-| `timeoutMs` | `15000` | 等待桥就绪的最长时间 |
-| `probeTimeoutMs` | `5000` | 探活（`GET /health`）超时 |
-| `invokeTimeoutMs` | `35000` | 单次命令调用超时 |
-| `token` | 描述文件里的 `token` | 显式指定鉴权令牌 |
+**所有选项都有合理默认值，一个都不用填也能跑。**
+下表的「何时需要」一列说明了**什么情况下**才需要动它：
+
+| 选项 | 默认值 | 说明 | 何时需要 |
+| --- | --- | --- | --- |
+| `baseUrl` | – | 显式指定桥的基地址 | 一般不用填。桥不在默认端口、且你不想依赖自动发现时 |
+| `port` | – | 显式指定桥的端口（探测失败**不回退**） | 一般不用填。同上；显式端口探测失败**不会**回退 |
+| `windowLabel` | `"main"` | `Window.getCurrent()` 返回的标签 | 一般不用填。承载 IPC 的窗口不叫 `main` 时 |
+| `webviewLabel` | 同 `windowLabel` | 承载 IPC 的 webview 标签（`metadata.currentWebview.label`） | 一般不用填。同上 |
+| `events` | `true` | 是否订阅事件流 | 一般不用填。想彻底关掉事件订阅时 |
+| `eventPollIntervalMs` | `1000` | 事件轮询间隔（毫秒） | 一般不用填。事件量大、想拉快一点时 |
+| `discoveryRoute` | `/__tauri_dev_bridge__/info` | 同源发现路由 | 一般不用填。自建了发现中间件、或换了路由时 |
+| `fallbackPort` | `6222` | 兜底探测端口 | 一般不用填。桥固定跑在非 `6222` 的端口时 |
+| `timeoutMs` | `15000` | 等待桥就绪的最长时间 | 一般不用填。桌面应用启动特别慢时 |
+| `probeTimeoutMs` | `5000` | 探活（`GET /health`）超时 | 一般不用填。探活经常超时（慢机器 / 慢容器）时 |
+| `invokeTimeoutMs` | `35000` | 单次命令调用超时 | 一般不用填。后端命令特别慢时 |
+| `token` | 描述文件里的 `token` | 显式指定鉴权令牌 | 一般不用填。开启了令牌校验、且前端拿不到描述文件时 |
 
 返回值是一个句柄：
 
@@ -250,6 +310,8 @@ handle.dispose()     // 拆除 shim（主要用于测试）
 
 桥的接口本身也是一等公民，可以直接用 `curl` 调试。
 完整契约见 **[docs/protocol.md](./docs/protocol.md)**。
+
+> 桥启动时会在日志里打一行**可直接复制粘贴**的 `curl` 示例（端口是实际端口）。
 
 **默认不需要令牌**（`Builder::require_token(true)` 才开启校验），
 所以 `curl` 直接调就行：
@@ -484,13 +546,13 @@ tauri_plugin_web_dev_bridge::Builder::new().require_token(true).build()
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| 浏览器控制台报 `未找到调试桥` | 桌面应用没启动。先跑 `pnpm tauri dev`，再刷新浏览器 |
+| 浏览器控制台报 `未找到调试桥` | 两种常见原因：① 桌面应用没启动 → 先跑 `pnpm tauri dev`，再刷新浏览器；② 应用已启动但 `6222` 被占用、桥用了随机端口 → 在 `vite.config.ts` 注册 `webDevBridgeVitePlugin()`（或显式传 `port`） |
 | `HTTP 401` | **仅在 `require_token(true)` 时出现**：令牌缺失或过期（桥重启过）。从描述文件重新取令牌；或检查 `installWebDevBridge({ token })` |
 | `HTTP 403` | `Host` / `Origin` 不匹配。检查是否通过代理或非 loopback 地址访问 |
 | 桥返回 `webview \`main\` 不可用` | 应用窗口尚未创建；桥在应用 `setup` 之后才可用，稍等重试 |
 | 事件收不到 | 确认应用在 `emit` 该事件；内核未运行时不会有流量/连接类事件 |
 | 事件轮询停止并告警 `HTTP 409` | 该客户端已处于 SSE 流模式。同一客户端不能同时用轮询与 SSE |
-| 端口被占用 | 自动退化为随机端口，此时只能通过描述文件发现（确认 vite 插件已注册） |
+| 端口被占用 | 自动退化为随机端口，此时只能通过描述文件发现（注册 vite 插件，或给前端显式传 `port`） |
 | 跨域报错 | 桥只监听 `127.0.0.1`；若页面来自其他源，用 `Builder::allow_origin()` 收紧/放开 |
 
 更多见 **[docs/troubleshooting.md](./docs/troubleshooting.md)**。

@@ -1,4 +1,4 @@
-import { BRIDGE_TOKEN_HEADER, DEFAULT_INVOKE_TIMEOUT_MS } from './constants'
+import { BRIDGE_TOKEN_HEADER, DEFAULT_BRIDGE_PORT, DEFAULT_INVOKE_TIMEOUT_MS } from './constants'
 import { base64ToArrayBuffer, serializeInvokeArgs } from './serialize'
 import { createTimeout } from './timeout'
 import type { BridgeDescriptor, BridgeEvent, InvokeEnvelope, InvokeOptions } from './types'
@@ -87,11 +87,89 @@ export interface BridgeTransportOptions {
   token?: string
   /** 单次请求的超时（毫秒），默认 35000。 */
   timeoutMs?: number
+  /**
+   * 调用方显式指定的端口（**仅用于错误提示**）。
+   *
+   * 显式端口探测失败时**不回退**，因此错误文案必须说清「配置的端口上没有桥」，
+   * 而不能建议「注册 vite 插件」——那条建议只对默认端口场景有意义。
+   */
+  explicitPort?: number
+  /**
+   * 调用方显式指定的基地址（**仅用于错误提示**）。
+   *
+   * 显式 `baseUrl` **不探测、不回退**（见 `src/discovery.ts`），
+   * 因此「这个地址上没有桥」只有等**真正的网络请求失败**时才知道——
+   * 这时用它组装可执行文案（「配置的地址 X 上没有桥」+ 下一步）。
+   */
+  explicitBaseUrl?: string
+  /**
+   * 兜底探测的端口（**仅用于错误提示**）。
+   *
+   * 默认情形下的「未找到调试桥」文案要说清**实际探测的是哪个端口**，
+   * 不能写死 `6222`——`fallbackPort` 是公开可配的。
+   */
+  fallbackPort?: number
 }
 
-const NOT_FOUND_MESSAGE =
-  '[web-dev-bridge] 未找到调试桥：请确认桌面应用已启动（`pnpm tauri dev`），' +
-  '且已注册 web-dev-bridge 插件。'
+/** 「未找到调试桥」时用来生成可执行提示的上下文。 */
+export interface NotFoundHints {
+  /** 调用方显式指定的端口。 */
+  explicitPort?: number
+  /** 兜底探测的端口（默认 `DEFAULT_BRIDGE_PORT`）。 */
+  fallbackPort?: number
+}
+
+/**
+ * 生成「未找到调试桥」的错误文案。
+ *
+ * 用户卡住时最常见的两个原因是：
+ * 1. **桌面应用没启动**——桥活在应用进程里；
+ * 2. **兜底探测端口被占用、Rust 侧用了随机端口**，而前端没注册 vite 插件，
+ *    只能靠兜底探测（探不到）。
+ *
+ * 因此文案必须**直接给出下一步动作**，而不是只描述现象。
+ * 显式指定了 `port` 时另作提示：显式端口探测失败**不回退**，
+ * 「注册 vite 插件」那条建议在那里**不适用**。
+ *
+ * > **显式 `baseUrl` 不在这里**：它**不探测、不回退**，因此永远走不到
+ * > 「未找到调试桥」这条路（见 `src/discovery.ts`）；对应文案在
+ * > **网络失败**路径上组装（见 `BridgeTransport.buildNetworkFailureMessage`）。
+ */
+export function buildNotFoundMessage(hints: NotFoundHints = {}): string {
+  const head = '[web-dev-bridge] 未找到调试桥'
+
+  if (hints.explicitPort !== undefined) {
+    return (
+      `${head}：配置的端口 ${hints.explicitPort} 上没有桥。` +
+      '请确认桌面应用已启动（`pnpm tauri dev`），或换一个端口。'
+    )
+  }
+
+  const fallbackPort = hints.fallbackPort ?? DEFAULT_BRIDGE_PORT
+  return [
+    `${head}。请按顺序排查：`,
+    '1) 桌面应用未启动 → 运行 `pnpm tauri dev`；',
+    `2) 应用已启动但桥可能用了随机端口（兜底探测端口 ${fallbackPort} 被占用）→ ` +
+      '在 vite.config.ts 注册 `webDevBridgeVitePlugin()`，或给 installWebDevBridge 显式传 `port`。',
+  ].join('\n')
+}
+
+/**
+ * 生成 `401`（unauthorized）的可执行文案。
+ *
+ * 默认配置下**不要求**令牌（`Builder::require_token(true)` 才开启校验），
+ * 因此 `401` 几乎必然意味着「**桥开启了令牌校验，但前端没拿到令牌**」：
+ * 前端只有在**同源发现路由**那条路上才拿得到描述文件里的令牌
+ * （兜底探测端口拿到的描述信息里**没有**令牌）。
+ */
+function buildUnauthorizedMessage(subject: string): string {
+  return (
+    `[web-dev-bridge] ${subject}：HTTP 401 —— ` +
+    '桥要求鉴权令牌，但前端没拿到令牌。' +
+    '请在 vite.config.ts 注册 `webDevBridgeVitePlugin()`，' +
+    '或给 `installWebDevBridge({ token })` 显式传入令牌。'
+  )
+}
 
 /** 把任意异常转成可读文本。 */
 function describeError(error: unknown): string {
@@ -160,6 +238,8 @@ export class BridgeTransport {
   private readonly invalidate?: () => void
   private readonly token?: string
   private readonly timeoutMs: number
+  private readonly notFoundHints: NotFoundHints
+  private readonly explicitBaseUrl?: string
 
   constructor(options: BridgeTransportOptions) {
     this.clientId = options.clientId
@@ -168,6 +248,11 @@ export class BridgeTransport {
     this.invalidate = options.invalidate
     this.token = options.token
     this.timeoutMs = options.timeoutMs ?? DEFAULT_INVOKE_TIMEOUT_MS
+    this.explicitBaseUrl = options.explicitBaseUrl
+    this.notFoundHints = {
+      explicitPort: options.explicitPort,
+      fallbackPort: options.fallbackPort,
+    }
   }
 
   private get fetch(): typeof fetch {
@@ -183,6 +268,25 @@ export class BridgeTransport {
     const token = this.token ?? descriptor.token
     if (token) headers[BRIDGE_TOKEN_HEADER] = token
     return headers
+  }
+
+  /**
+   * 组装网络失败时的文案。
+   *
+   * 显式 `baseUrl` **不探测、不回退**（见 `src/discovery.ts`），
+   * 所以「这个地址上没有桥」只有等**真正发请求失败**时才知道——
+   * 这时必须说清「配置的地址 X 上没有桥」并给出下一步，
+   * 而不是把 `ECONNREFUSED` 之类的底层细节甩给用户当主文案。
+   */
+  private buildNetworkFailureMessage(subject: string, detail: string): string {
+    if (this.explicitBaseUrl) {
+      return (
+        `[web-dev-bridge] ${subject}：配置的地址 ${this.explicitBaseUrl} 上没有桥` +
+        '（连接被拒绝或不可达）。请确认桌面应用已启动（`pnpm tauri dev`），' +
+        `或换一个正确的地址。技术细节：${detail}`
+      )
+    }
+    return `[web-dev-bridge] ${subject}：${detail}`
   }
 
   /**
@@ -220,7 +324,7 @@ export class BridgeTransport {
     label: string,
   ): Promise<T> {
     const descriptor = await this.resolveDescriptor()
-    if (!descriptor) throw new Error(NOT_FOUND_MESSAGE)
+    if (!descriptor) throw new Error(buildNotFoundMessage(this.notFoundHints))
 
     try {
       return await run(descriptor)
@@ -279,12 +383,15 @@ export class BridgeTransport {
           )
         }
         throw new BridgeNetworkError(
-          `[web-dev-bridge] 命令 ${cmd} 请求失败：${describeError(error)}`,
+          this.buildNetworkFailureMessage(`命令 ${cmd} 请求失败`, describeError(error)),
           error,
         )
       }
 
-      if (response.status === 401 || response.status === 403) {
+      if (response.status === 401) {
+        throw new BridgeHttpError(buildUnauthorizedMessage(`命令 ${cmd} 被拒绝`), response.status)
+      }
+      if (response.status === 403) {
         throw new BridgeHttpError(
           `[web-dev-bridge] 命令 ${cmd} 被拒绝：HTTP ${response.status}`,
           response.status,
@@ -352,7 +459,7 @@ export class BridgeTransport {
           )
         }
         throw new BridgeNetworkError(
-          `[web-dev-bridge] 拉取事件失败：${describeError(error)}`,
+          this.buildNetworkFailureMessage('拉取事件失败', describeError(error)),
           error,
         )
       }
@@ -363,11 +470,11 @@ export class BridgeTransport {
           409,
         )
       }
-      if (response.status === 401 || response.status === 403) {
-        throw new BridgeHttpError(
-          `[web-dev-bridge] 拉取事件被拒绝：HTTP ${response.status}`,
-          response.status,
-        )
+      if (response.status === 401) {
+        throw new BridgeHttpError(buildUnauthorizedMessage('拉取事件被拒绝'), response.status)
+      }
+      if (response.status === 403) {
+        throw new BridgeHttpError('[web-dev-bridge] 拉取事件被拒绝：HTTP 403', response.status)
       }
       if (!response.ok) {
         throw new BridgeHttpError(

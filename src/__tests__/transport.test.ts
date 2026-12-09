@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
-import { BridgeTimeoutError, BridgeTransport } from '../transport'
+import { waitForBridge } from '../discovery'
+import {
+  buildNotFoundMessage,
+  BridgeHttpError,
+  BridgeTimeoutError,
+  BridgeTransport,
+} from '../transport'
 import { bytesToBase64 } from '../serialize'
 import type { BridgeDescriptor } from '../types'
 
@@ -89,6 +95,30 @@ function createSlowBodyFetch() {
         }),
     } as unknown as Response
   }) as unknown as typeof fetch
+}
+
+/**
+ * 构造一个「连接被拒绝」的假 fetch。
+ *
+ * 模拟「配置的地址上没有桥」：TCP 连接直接失败（`ECONNREFUSED`），
+ * 而不是拿到某个 HTTP 状态码。
+ */
+function createConnectionRefusedFetch() {
+  return vi.fn(async () => {
+    const error = new TypeError('fetch failed')
+    ;(error as { cause?: unknown }).cause = { code: 'ECONNREFUSED' }
+    throw error
+  }) as unknown as typeof fetch
+}
+
+/** 抓取 invoke 抛出的错误对象。 */
+async function captureInvokeError(transport: BridgeTransport): Promise<Error & { name: string }> {
+  try {
+    await transport.invoke('db_get_app_config')
+  } catch (error) {
+    return error as Error & { name: string }
+  }
+  throw new Error('invoke 应当失败')
 }
 
 describe('BridgeTransport.pollEvents', () => {
@@ -810,5 +840,145 @@ describe('BridgeTransport.startEventPolling', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('未找到调试桥时的错误提示', () => {
+  it('默认情况给出两条可执行的下一步（启动应用 / 随机端口）', async () => {
+    const transport = new BridgeTransport({
+      clientId: CLIENT_ID,
+      resolveDescriptor: async () => null,
+      fetchImpl: createFetch({}),
+    })
+
+    const error = await captureInvokeError(transport)
+    expect(error.message).toContain('未找到调试桥')
+    // 桌面应用没启动 → 先跑起来。
+    expect(error.message).toContain('`pnpm tauri dev`')
+    // 应用已启动但端口随机 → 注册 vite 插件（或显式传 port）。
+    expect(error.message).toContain('webDevBridgeVitePlugin()')
+    expect(error.message).toContain('`port`')
+    // 错误类型语义不变：仍是普通的 Error。
+    expect(error.name).toBe('Error')
+  })
+
+  it('显式端口探测失败时说明「配置的端口上没有桥」', async () => {
+    const transport = new BridgeTransport({
+      clientId: CLIENT_ID,
+      resolveDescriptor: async () => null,
+      fetchImpl: createFetch({}),
+      explicitPort: 7788,
+    })
+
+    const error = await captureInvokeError(transport)
+    expect(error.message).toContain('未找到调试桥')
+    expect(error.message).toContain('配置的端口 7788 上没有桥')
+    // 显式端口时不回退，因此「注册 vite 插件」这条建议**不适用**。
+    expect(error.message).not.toContain('webDevBridgeVitePlugin()')
+    expect(error.name).toBe('Error')
+  })
+
+  it('兜底探测端口取自实际探测的端口，不写死 6222', async () => {
+    const transport = new BridgeTransport({
+      clientId: CLIENT_ID,
+      resolveDescriptor: async () => null,
+      fetchImpl: createFetch({}),
+      fallbackPort: 7788,
+    })
+
+    const error = await captureInvokeError(transport)
+    expect(error.message).toContain('兜底探测端口 7788')
+    expect(error.message).not.toContain('6222')
+  })
+
+  it('buildNotFoundMessage 是纯函数：同样输入给出同样输出', () => {
+    expect(buildNotFoundMessage()).toBe(buildNotFoundMessage())
+    expect(buildNotFoundMessage({ explicitPort: 6222 })).toBe(
+      buildNotFoundMessage({ explicitPort: 6222 }),
+    )
+  })
+
+  it('buildNotFoundMessage 分情形输出', () => {
+    const fallback = buildNotFoundMessage()
+    expect(fallback).toContain('未找到调试桥')
+    expect(fallback).toContain('pnpm tauri dev')
+    expect(fallback).toContain('webDevBridgeVitePlugin()')
+    // 默认情形说「兜底探测端口」并给出**实际**端口。
+    expect(fallback).toContain('兜底探测端口 6222')
+
+    const explicitPort = buildNotFoundMessage({ explicitPort: 7788 })
+    expect(explicitPort).toContain('配置的端口 7788 上没有桥')
+  })
+})
+
+describe('显式 baseUrl 指向没有桥的地址时', () => {
+  const BASE_URL = 'http://127.0.0.1:9999'
+
+  it('说明「配置的地址上没有桥」并给出启动应用的下一步', async () => {
+    const transport = new BridgeTransport({
+      clientId: CLIENT_ID,
+      // **真实链路**：显式 baseUrl 不探测、不回退，发现阶段直接给出描述信息，
+      // 因此「地址上没有桥」这件事只有等真正发请求失败时才知道。
+      resolveDescriptor: () => waitForBridge({ baseUrl: BASE_URL }),
+      fetchImpl: createConnectionRefusedFetch(),
+      explicitBaseUrl: BASE_URL,
+    })
+
+    const error = await captureInvokeError(transport)
+    expect(error.message).toContain(`配置的地址 ${BASE_URL} 上没有桥`)
+    expect(error.message).toContain('pnpm tauri dev')
+    // 底层 errno 只作为「技术细节」出现，**不是**主文案。
+    expect(error.message).toContain('技术细节')
+  })
+
+  it('拉取事件时同样说明「配置的地址上没有桥」', async () => {
+    const transport = new BridgeTransport({
+      clientId: CLIENT_ID,
+      resolveDescriptor: () => waitForBridge({ baseUrl: BASE_URL }),
+      fetchImpl: createConnectionRefusedFetch(),
+      explicitBaseUrl: BASE_URL,
+    })
+
+    const error = await transport.pollEvents(0).catch((e: unknown) => e)
+    expect((error as Error).message).toContain(`配置的地址 ${BASE_URL} 上没有桥`)
+    expect((error as Error).message).toContain('pnpm tauri dev')
+  })
+})
+
+describe('401 的错误提示', () => {
+  it('说明「前端没拿到令牌」并给出可执行的下一步', async () => {
+    const fetchImpl = createStatusFetch(401, { ok: false, error: 'unauthorized' })
+    const transport = new BridgeTransport({
+      clientId: CLIENT_ID,
+      resolveDescriptor: async () => DESCRIPTOR,
+      fetchImpl,
+    })
+
+    const error = await captureInvokeError(transport)
+    expect(error.message).toContain('令牌')
+    expect(error.message).toContain('webDevBridgeVitePlugin()')
+    expect(error.message).toContain('installWebDevBridge({ token })')
+    // 状态码语义不变：仍然是 401，且**不是**超时错误。
+    expect(error.message).toContain('401')
+    expect(error.name).not.toBe('BridgeTimeoutError')
+  })
+
+  it('拉取事件时同样给出「前端没拿到令牌」的可执行文案', async () => {
+    const fetchImpl = createStatusFetch(401, { ok: false, error: 'unauthorized' })
+    const transport = new BridgeTransport({
+      clientId: CLIENT_ID,
+      resolveDescriptor: async () => DESCRIPTOR,
+      fetchImpl,
+    })
+
+    const error = await transport.pollEvents(0).catch((e: unknown) => e)
+    expect((error as Error).message).toContain('令牌')
+    expect((error as Error).message).toContain('webDevBridgeVitePlugin()')
+  })
+
+  it('BridgeHttpError 保持 status 与 name 语义', () => {
+    const error = new BridgeHttpError('boom', 401)
+    expect(error.name).toBe('BridgeHttpError')
+    expect(error.status).toBe(401)
   })
 })

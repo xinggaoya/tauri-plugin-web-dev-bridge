@@ -1,4 +1,5 @@
 import { discoverBridge, getClientId, waitForBridge } from './discovery'
+import { DEFAULT_BRIDGE_PORT } from './constants'
 import { createTauriInternals } from './internals'
 import { BridgeTransport } from './transport'
 import type { BridgeDescriptor } from './types'
@@ -158,6 +159,15 @@ export function installWebDevBridge(options: InstallWebDevBridgeOptions = {}): W
     invalidate,
     token: options.token,
     timeoutMs: options.invokeTimeoutMs,
+    // 显式指定的地址 / 端口只用于**错误文案**：
+    // - 显式端口探测失败**不回退**，因此不能给「注册 vite 插件」的建议；
+    // - 显式 baseUrl **不探测、不回退**，「这个地址上没有桥」只有等
+    //   **网络失败**时才知道（见 `src/transport.ts`）。
+    explicitPort: options.port,
+    explicitBaseUrl: options.baseUrl,
+    // 兜底探测端口：默认情形下的「未找到调试桥」文案要说清
+    // **实际探测的是哪个端口**（`fallbackPort` 是公开可配的选项）。
+    fallbackPort: options.fallbackPort ?? DEFAULT_BRIDGE_PORT,
   })
 
   const windowLabel = options.windowLabel ?? 'main'

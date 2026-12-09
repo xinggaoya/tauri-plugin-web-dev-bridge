@@ -1,15 +1,23 @@
 # 故障排查
 
 > 默认配置**不要求** `X-Bridge-Token`，所以本文里的 `curl` 示例直接可用。
-> 下面的示例**仍然**带上了这个头（多余的头会被服务端忽略），
-> 只有**开启令牌校验**（`Builder::require_token(true)`）时它才**必须**存在。
+> 只有**开启令牌校验**（`Builder::require_token(true)`）时才需要多带一个头
+> （多余的头会被服务端忽略）。
 > 取法见 [protocol.md §9](./protocol.md#9-用-curl-调试)。
 
 ```bash
 DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 URL=$(jq -r .url "$DESC")
-TOKEN=$(jq -r .token "$DESC")   # 仅开启令牌校验时需要
+# 仅「开启令牌校验」时才需要这一行：
+# TOKEN=$(jq -r .token "$DESC")
 ```
+
+> **vite 插件是可选的**：Rust 侧默认监听 `6222`，前端会兜底探测这个端口，
+> 因此**不注册 `webDevBridgeVitePlugin()` 也能零配置连上**；
+> 只有 `6222` 被占用、Rust 侧退化为随机端口时才需要注册它（见[端口冲突](#端口冲突这时才需要-vite-插件)）。
+>
+> **这一条以未开启令牌校验为前提** —— 开启 `require_token(true)` 后，前端需要描述文件里的令牌，
+> 而令牌只能通过 vite 发现路由拿到（或手动 `installWebDevBridge({ token })` 显式传入）。
 
 ---
 
@@ -18,19 +26,32 @@ TOKEN=$(jq -r .token "$DESC")   # 仅开启令牌校验时需要
 **现象**
 
 ```
-[web-dev-bridge] 未找到调试桥：请确认桌面应用已启动（`pnpm tauri dev`），且已注册 webDevBridgeVitePlugin()。
+[web-dev-bridge] 未找到调试桥。请按顺序排查：
+1) 桌面应用未启动 → 运行 `pnpm tauri dev`；
+2) 应用已启动但桥可能用了随机端口（兜底探测端口 6222 被占用）→ 在 vite.config.ts 注册 `webDevBridgeVitePlugin()`，或给 installWebDevBridge 显式传 `port`。
 ```
 
 **原因**
 
-桥活在**应用进程**里。桌面应用没启动时，桥自然不存在。
+桥活在**应用进程**里，因此有两个常见卡点：
+
+1. **桌面应用没启动**——桥自然不存在；
+2. **应用已启动，但 `6222` 被占用**——Rust 侧退化为随机端口，
+   而前端只能靠兜底探测 `6222`（探不到）。
+   *不注册 vite 插件时，桥拿到默认端口就一切正常*；
+   只有桥用了随机端口时才需要 vite 插件。
 
 **处理**
 
 1. 先跑 `pnpm tauri dev`，等桌面窗口出现；
 2. 刷新浏览器页面；
-3. 若应用已启动仍报错，检查 `vite.config.ts` 里是否注册了 `webDevBridgeVitePlugin()`
-   （没有它，前端只能靠兜底探测 `6222`，而 Rust 侧可能用了随机端口）。
+3. 若应用已启动仍报错，检查 `6222` 是否被占用
+   （`lsof -i :6222` / `netstat -ano | findstr :6222`）；
+   被占用时，在 `vite.config.ts` 里注册 `webDevBridgeVitePlugin()`，
+   或给前端显式传 `port`（桥的实际端口打在启动日志里）。
+
+> **显式传了 `port` 时**，错误文案会变成
+> 「配置的端口 NNNN 上没有桥」——显式端口探测失败**不会回退**到别的端口。
 
 用下面的命令确认桥是否活着（`/health` **免令牌**）：
 
@@ -138,11 +159,12 @@ curl -i -H "X-Bridge-Token: $TOKEN" "$URL/health"
 # 手动订阅一个事件，再拉一次
 curl -X POST "$URL/invoke" \
   -H 'Content-Type: application/json' \
-  -H "X-Bridge-Token: $TOKEN" \
   -d '{"cmd":"plugin:event|listen","args":{"event":"kernel-status-changed"},"clientId":"debug"}'
 
-curl -H "X-Bridge-Token: $TOKEN" "$URL/events?client=debug&since=0"
+curl "$URL/events?client=debug&since=0"
 ```
+
+> 开启令牌校验时，上面每一条都要多带一个 `-H "X-Bridge-Token: $TOKEN"`。
 
 ---
 
@@ -164,7 +186,7 @@ curl -H "X-Bridge-Token: $TOKEN" "$URL/events?client=debug&since=0"
 同一个 `clientId` 不要同时用两种通道。SSE 通道主要用于命令行调试：
 
 ```bash
-curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
+curl -N "$URL/events/stream?client=my-client"
 ```
 
 ---
@@ -230,12 +252,18 @@ tauri_plugin_web_dev_bridge::Builder::new()
 
 ---
 
-## 端口冲突
+## 端口冲突（这时才需要 vite 插件）
 
 Rust 侧优先监听 `6222`；被占用时**自动退化为系统随机端口**，
 并把实际端口写进 `<temp>/tauri-web-dev-bridge.json`。
 
-如果前端找不到桥，通常是 vite 中间件没生效。确认：
+**端口冲突不会让桥“坏掉”**，只会让端口不再固定：
+
+- 桥拿到默认端口（`6222`）时，前端兜底探测就能连上，**不需要 vite 插件**；
+- 桥用了随机端口时，前端必须靠同源发现路由拿到真实端口，
+  这才需要在 `vite.config.ts` 里注册 `webDevBridgeVitePlugin()`。
+
+确认发现路由是否生效：
 
 ```bash
 curl http://localhost:6221/__tauri_dev_bridge__/info
@@ -244,6 +272,9 @@ curl http://localhost:6221/__tauri_dev_bridge__/info
 
 返回 `null` 说明桌面应用还没写描述文件（应用未启动，或进程已经退出）。
 `X-Tauri-Dev-Bridge-Hint` 响应头里也有一句提示。
+
+> 另一个更简单的办法：启动日志里会打出**桥的实际端口**
+> （以及一行可直接复制的 `curl` 示例）。
 
 ---
 
@@ -262,10 +293,10 @@ curl http://localhost:6221/__tauri_dev_bridge__/info
 
 ```bash
 # 看看请求头与响应头（含 CORS 与鉴权协商）
-curl -v -H "X-Bridge-Token: $TOKEN" "$URL/health"
+curl -v "$URL/health"
 
 # 持续打印事件流（SSE 辅助通道；注意 -N 是给 SSE 用的，/health 不是流）
-curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
+curl -N "$URL/events/stream?client=my-client"
 ```
 
 > ⚠️ `curl -N` **只对 SSE 有意义**（关闭缓冲、逐帧输出）。
@@ -286,7 +317,20 @@ tauri::Builder::default()
 ```
 [web-dev-bridge] 已启动 → http://127.0.0.1:6222（POST /invoke、GET /events、GET /health）
 [web-dev-bridge] 描述文件: /tmp/tauri-web-dev-bridge.json
+[web-dev-bridge] 调试示例：curl -X POST http://127.0.0.1:6222/invoke -H 'Content-Type: application/json' -d '{"cmd":"your_command","args":{}}'
 ```
+
+最后一行是**可直接复制粘贴**的（端口是实际端口）；
+开启令牌校验时它会改成**平台中立**的说明——指出令牌在描述文件的哪个字段、
+请求头叫什么（令牌从描述文件里取，**令牌本身不会被打进日志**）：
+
+```
+[web-dev-bridge] 调试示例：启用令牌校验：令牌在 /tmp/tauri-web-dev-bridge.json 的 token 字段，请求头为 X-Bridge-Token: <令牌>；请求：POST http://127.0.0.1:6222/invoke，Content-Type: application/json，body {"cmd":"your_command","args":{}}
+```
+
+> 令牌情形**故意不给一行 curl**：单引号在 Windows CMD 下是字面量（JSON 会变非法），
+> `$(jq …)` 是 bash 专有语法，而 PowerShell 5.1 里的 `curl` 还是
+> `Invoke-WebRequest` 的别名——没有任何一行能同时在三个 shell 里跑。
 
 ---
 

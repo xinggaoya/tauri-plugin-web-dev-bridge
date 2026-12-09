@@ -236,6 +236,30 @@ describe('installWebDevBridge', () => {
     expect(internals.metadata.currentWebview.label).toBe('main-webview')
   })
 
+  it('显式 baseUrl 指向没有桥的端口时，给出「配置的地址上没有桥」的可执行提示', async () => {
+    // 真实链路：显式 baseUrl **不探测、不回退**（发现阶段直接给出描述信息），
+    // 因此「地址上没有桥」只有等真正发请求失败时才知道——
+    // 这时必须说清「配置的地址上没有桥」并给出「先跑 pnpm tauri dev」的下一步。
+    const baseUrl = 'http://127.0.0.1:9999'
+    const fetchImpl = vi.fn(async () => {
+      const error = new TypeError('fetch failed')
+      ;(error as { cause?: unknown }).cause = { code: 'ECONNREFUSED' }
+      throw error
+    }) as unknown as typeof fetch
+
+    const handle = installWebDevBridge({ baseUrl, fetchImpl })
+    const internals = scope.__TAURI_INTERNALS__ as {
+      invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>
+    }
+
+    const error = await internals.invoke('db_get_app_config').catch((e: unknown) => e)
+
+    expect((error as Error).message).toContain(`配置的地址 ${baseUrl} 上没有桥`)
+    expect((error as Error).message).toContain('pnpm tauri dev')
+
+    handle.dispose()
+  })
+
   it('桥重启后（端口与 token 都变了）重新发现并重试一次', async () => {
     const urls: string[] = []
     let bridgePort = 6222

@@ -12,19 +12,31 @@ tauri::Builder::default()
     .plugin(tauri_plugin_web_dev_bridge::Builder::new().build())
     .setup(|app| {
         // 需要 App<Wry> 才能取到 invoke_key，故放在应用自己的 setup 钩子里。
-        // start() 返回 Result<Option<BridgeHandle>, BridgeError>：
-        //   None      = 桥被禁用（release 构建默认如此）
-        //   Some(..)  = 已启动，handle 里有 port / url / token / descriptor_path
-        match tauri_plugin_web_dev_bridge::start(app)? {
-            None => log::info!("web-dev-bridge 已禁用"),
-            Some(handle) => log::info!("web-dev-bridge 已启动：{}", handle.url),
-        }
+        tauri_plugin_web_dev_bridge::start(app)?;
         Ok(())
     })
     .run(tauri::generate_context!())
 ```
 
-> v0.1.x 的写法 `start(app)?;` 仍能编译，但拿不到端口与令牌。
+`start()` 返回 `Result<Option<BridgeHandle>, BridgeError>`：
+
+- `Ok(None)`：桥被禁用（release 构建默认如此）；
+- `Ok(Some(handle))`：已启动（`handle` 里有 `port` / `url` / `token` / `descriptor_path`）；
+- `Err(error)`：插件未注册 / 重复启动 / 端口绑定失败 / 描述文件写失败（四类）。
+
+**只有需要知道端口 / 地址时**，才改用 `if let`：
+
+```rust
+.setup(|app| {
+    if let Some(handle) = tauri_plugin_web_dev_bridge::start(app)? {
+        log::info!("web-dev-bridge 已启动：{}（端口 {}）", handle.url, handle.port);
+    }
+    Ok(())
+})
+```
+
+> 端口与地址也会打在启动日志里（含一行可直接复制的 `curl` 示例），
+> 因此**绝大多数情况下不需要写这行**。
 
 ## 鉴权
 

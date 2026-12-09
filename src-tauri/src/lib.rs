@@ -96,6 +96,22 @@
 //! ```
 //!
 //! 在 Tauri 环境下 `installWebDevBridge()` 是**空操作**，不会影响桌面端行为。
+//!
+//! ## 需要端口 / 地址时
+//!
+//! `start()` 返回 `Result<Option<BridgeHandle>, BridgeError>`；**只有**需要知道
+//! 端口 / 地址时才改用 `if let` 形式：
+//!
+//! ```rust,ignore
+//! .setup(|app| {
+//!     if let Some(handle) = tauri_plugin_web_dev_bridge::start(app)? {
+//!         log::info!("web-dev-bridge 已启动：{}（端口 {}）", handle.url, handle.port);
+//!     }
+//!     Ok(())
+//! })
+//! ```
+//!
+//! 端口与地址也会打在启动日志里（含一行可直接复制的 `curl` 示例）。
 
 mod auth;
 mod channel;
@@ -445,6 +461,39 @@ fn bind_listener(port: u16) -> Result<std::net::TcpListener, std::io::Error> {
     }
 }
 
+/// 生成一行**可直接复制粘贴**的调试命令（或一段平台中立的说明）。
+///
+/// 抽成纯函数是为了能直接单测——`log` facade 的输出不好断言，
+/// 而这行命令是用户最常复制的东西，值得逐字校验。
+///
+/// **绝不**把令牌本身写进这行命令：启用令牌校验时只提示令牌**从哪取**
+/// （描述文件里的 `token` 字段）与请求头的名字。
+///
+/// ## 为什么令牌情形不给一行 curl
+///
+/// 单引号在 Windows CMD 下是**字面量**（`JSON` 会变成非法），
+/// `$(jq -r .token …)` 是 **bash 专有**语法，
+/// 而 PowerShell 5.1 里的 `curl` 还是 `Invoke-WebRequest` 的别名——
+/// 没有任何一行能同时在三个 shell 里跑。
+/// 因此令牌情形改成**平台中立**的说明：令牌从哪取、请求头叫什么。
+///
+/// `token` 参数只为了让单测能证明「令牌绝不进入输出」而传进来——**刻意不使用**。
+fn debug_example(port: u16, require_token: bool, descriptor_path: &Path, token: &str) -> String {
+    // 令牌**只**用于让单测证明它不会泄漏；这里刻意不把它写进任何输出。
+    let _ = token;
+
+    let url = format!("http://127.0.0.1:{port}/invoke");
+    let body = r#"{"cmd":"your_command","args":{}}"#;
+    if require_token {
+        return format!(
+            "启用令牌校验：令牌在 {path} 的 token 字段，请求头为 X-Bridge-Token: <令牌>；\
+             请求：POST {url}，Content-Type: application/json，body {body}",
+            path = descriptor_path.display(),
+        );
+    }
+    format!("curl -X POST {url} -H 'Content-Type: application/json' -d '{body}'")
+}
+
 /// 启动浏览器调试桥。
 ///
 /// 需要在应用的 `setup` 钩子里调用：
@@ -471,6 +520,9 @@ fn bind_listener(port: u16) -> Result<std::net::TcpListener, std::io::Error> {
 /// - `Ok(None)`：桥被禁用（`Builder::enabled(false)`）；
 /// - `Ok(Some(handle))`：启动成功，`handle` 里是端口、地址、令牌与描述文件路径；
 /// - `Err(error)`：插件未注册、重复启动、端口绑定失败或描述文件写入失败。
+///
+/// **只有需要知道端口 / 地址时**才改用 `if let` 形式
+/// （`if let Some(handle) = start(app)? { … }`）；端口与地址也会打在启动日志里。
 pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
     let state = app.try_state::<BridgeState>();
     let already_started = app.try_state::<BridgeHandle>().is_some();
@@ -592,6 +644,11 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
     app.manage(bridge_handle.clone());
 
     // 7. 后台 accept 循环。
+    //
+    //    令牌在下面被移进后台任务，因此**先**把调试示例拼好
+    //    （拼出来的字符串里**没有**令牌本身）。
+    let debug_example_line = debug_example(port, require_token, &descriptor_path, &token);
+
     tauri::async_runtime::spawn(async move {
         // `from_std` 需要运行时的 IO 驱动，必须在异步上下文里做。
         let listener = match tokio::net::TcpListener::from_std(listener) {
@@ -613,6 +670,8 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
 
     log::info!("[web-dev-bridge] 已启动 → {url}（POST /invoke、GET /events、GET /health）");
     log::info!("[web-dev-bridge] 描述文件: {}", descriptor_path.display());
+    // 给一行**可直接复制粘贴**的命令——用户不用自己去拼 URL、拼头、拼请求体。
+    log::info!("[web-dev-bridge] 调试示例：{debug_example_line}");
     if !require_token {
         // 默认不开令牌时必须说清残余风险与两条收紧路径。
         // **绝不**把令牌本身写进日志。
@@ -628,10 +687,10 @@ pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decide_start, remove_descriptor_on_exit, resolve_app_id, BridgeConfig, BridgeError,
-        BridgeHandle, Builder, StartDecision, DEFAULT_PORT,
+        debug_example, decide_start, remove_descriptor_on_exit, resolve_app_id, BridgeConfig,
+        BridgeError, BridgeHandle, Builder, StartDecision, DEFAULT_PORT,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
     use tauri::test::{mock_builder, mock_context, noop_assets};
     use tauri::Manager;
@@ -763,6 +822,151 @@ mod tests {
         assert!(rendered.contains("6222"));
         assert!(rendered.contains("http://127.0.0.1:6222"));
         assert!(rendered.contains("bridge.json"));
+    }
+
+    /// README / protocol.md §8.1 里推荐的**主路径写法**必须能编译，
+    /// 且**不产生任何警告**（用户项目里常有 `#![deny(warnings)]`）。
+    ///
+    /// 这里用同形状的闭包模拟 Tauri 的 `setup` 钩子：
+    /// 闭包返回 `Result<(), Box<dyn Error>>`，`?` 作用在
+    /// `Result<Option<BridgeHandle>, BridgeError>` 上，`Option` 被丢弃。
+    #[test]
+    fn the_documented_one_liner_setup_snippet_type_checks() {
+        fn setup_like(
+            start: impl Fn() -> Result<Option<BridgeHandle>, BridgeError>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            start()?;
+            Ok(())
+        }
+
+        let outcome = setup_like(|| {
+            Ok(Some(BridgeHandle {
+                port: 6222,
+                url: "http://127.0.0.1:6222".to_string(),
+                token: "a".repeat(64),
+                descriptor_path: PathBuf::from("/tmp/bridge.json"),
+            }))
+        });
+        assert!(outcome.is_ok(), "主路径写法应当编译并正常返回");
+    }
+
+    /// 默认（未启用令牌）时的调试示例：**不带任何令牌头**。
+    #[test]
+    fn debug_example_without_token_carries_no_token_header() {
+        let token = "e".repeat(64);
+        let command = debug_example(
+            6222,
+            false,
+            Path::new("/tmp/tauri-web-dev-bridge.json"),
+            &token,
+        );
+        assert!(
+            command.contains("http://127.0.0.1:6222/invoke"),
+            "调试示例必须指向实际端口: {command}"
+        );
+        assert!(
+            command.contains("'Content-Type: application/json'"),
+            "调试示例必须带上 JSON 协商头: {command}"
+        );
+        assert!(
+            command.contains(r#"{"cmd":"your_command","args":{}}"#),
+            "调试示例必须带一个可替换的命令体: {command}"
+        );
+        assert!(
+            !command.contains("X-Bridge-Token"),
+            "默认配置下不得出现令牌头: {command}"
+        );
+        assert!(command.starts_with("curl -X POST "));
+    }
+
+    /// 启用令牌校验时：提示令牌**从哪取**、请求头叫什么，
+    /// 但**绝不**打印令牌本身。
+    #[test]
+    fn debug_example_with_token_points_at_the_descriptor() {
+        let token = "c".repeat(64);
+        let command = debug_example(6222, true, Path::new("/tmp/bridge.json"), &token);
+        assert!(
+            command.contains("X-Bridge-Token"),
+            "启用令牌校验时必须提示请求头: {command}"
+        );
+        assert!(
+            command.contains("/tmp/bridge.json"),
+            "必须指出令牌在描述文件里: {command}"
+        );
+        assert!(
+            !command.contains(&token),
+            "调试示例绝不能泄露令牌: {command}"
+        );
+    }
+
+    /// 令牌情形的文案必须**跨平台**：
+    /// 单引号在 CMD 下是字面量、`$(jq …)` 是 bash 专有语法、
+    /// PowerShell 5.1 的 `curl` 还是 `Invoke-WebRequest` 的别名——
+    /// 因此**不能**给出一行只能在某个 shell 里跑的命令。
+    #[test]
+    fn debug_example_with_token_is_platform_neutral() {
+        let token = "f".repeat(64);
+        let command = debug_example(6222, true, Path::new("/tmp/bridge.json"), &token);
+        assert!(
+            !command.contains("jq"),
+            "令牌情形不得写 bash 专有的 jq 取值: {command}"
+        );
+        assert!(
+            !command.contains("$("),
+            "令牌情形不得写 bash 专有的命令替换: {command}"
+        );
+        assert!(
+            !command.contains("'"),
+            "令牌情形不得用 CMD 下不成立的单引号: {command}"
+        );
+        assert!(
+            command.contains("X-Bridge-Token: <令牌>"),
+            "令牌情形必须写明请求头的形状: {command}"
+        );
+    }
+
+    /// 令牌**绝不**进入输出：传进去的令牌既不出现，片段也不出现。
+    #[test]
+    fn debug_example_never_leaks_the_token() {
+        let token = "b".repeat(64);
+        let command = debug_example(6222, true, Path::new("/tmp/bridge.json"), &token);
+        assert!(
+            !command.contains(&token),
+            "调试示例泄露了完整令牌: {command}"
+        );
+        assert!(
+            !command.contains(&token[..16]),
+            "调试示例泄露了令牌片段: {command}"
+        );
+        assert!(
+            !command.contains(&token[32..]),
+            "调试示例泄露了令牌片段: {command}"
+        );
+    }
+
+    /// 端口必须用**实际**端口，不能写死 `6222`。
+    #[test]
+    fn debug_example_uses_the_actual_port() {
+        let token = "a".repeat(64);
+        let command = debug_example(45123, false, Path::new("/tmp/bridge.json"), &token);
+        assert!(
+            command.contains("http://127.0.0.1:45123/invoke"),
+            "调试示例必须用实际端口: {command}"
+        );
+        assert!(
+            !command.contains("6222"),
+            "调试示例不得写死默认端口: {command}"
+        );
+
+        let with_token = debug_example(45123, true, Path::new("/tmp/bridge.json"), &token);
+        assert!(
+            with_token.contains("45123"),
+            "令牌情形也必须用实际端口: {with_token}"
+        );
+        assert!(
+            !with_token.contains("6222"),
+            "令牌情形不得写死默认端口: {with_token}"
+        );
     }
 
     #[test]

@@ -61,7 +61,53 @@ export interface BridgeTransportOptions {
     token?: string;
     /** 单次请求的超时（毫秒），默认 35000。 */
     timeoutMs?: number;
+    /**
+     * 调用方显式指定的端口（**仅用于错误提示**）。
+     *
+     * 显式端口探测失败时**不回退**，因此错误文案必须说清「配置的端口上没有桥」，
+     * 而不能建议「注册 vite 插件」——那条建议只对默认端口场景有意义。
+     */
+    explicitPort?: number;
+    /**
+     * 调用方显式指定的基地址（**仅用于错误提示**）。
+     *
+     * 显式 `baseUrl` **不探测、不回退**（见 `src/discovery.ts`），
+     * 因此「这个地址上没有桥」只有等**真正的网络请求失败**时才知道——
+     * 这时用它组装可执行文案（「配置的地址 X 上没有桥」+ 下一步）。
+     */
+    explicitBaseUrl?: string;
+    /**
+     * 兜底探测的端口（**仅用于错误提示**）。
+     *
+     * 默认情形下的「未找到调试桥」文案要说清**实际探测的是哪个端口**，
+     * 不能写死 `6222`——`fallbackPort` 是公开可配的。
+     */
+    fallbackPort?: number;
 }
+/** 「未找到调试桥」时用来生成可执行提示的上下文。 */
+export interface NotFoundHints {
+    /** 调用方显式指定的端口。 */
+    explicitPort?: number;
+    /** 兜底探测的端口（默认 `DEFAULT_BRIDGE_PORT`）。 */
+    fallbackPort?: number;
+}
+/**
+ * 生成「未找到调试桥」的错误文案。
+ *
+ * 用户卡住时最常见的两个原因是：
+ * 1. **桌面应用没启动**——桥活在应用进程里；
+ * 2. **兜底探测端口被占用、Rust 侧用了随机端口**，而前端没注册 vite 插件，
+ *    只能靠兜底探测（探不到）。
+ *
+ * 因此文案必须**直接给出下一步动作**，而不是只描述现象。
+ * 显式指定了 `port` 时另作提示：显式端口探测失败**不回退**，
+ * 「注册 vite 插件」那条建议在那里**不适用**。
+ *
+ * > **显式 `baseUrl` 不在这里**：它**不探测、不回退**，因此永远走不到
+ * > 「未找到调试桥」这条路（见 `src/discovery.ts`）；对应文案在
+ * > **网络失败**路径上组装（见 `BridgeTransport.buildNetworkFailureMessage`）。
+ */
+export declare function buildNotFoundMessage(hints?: NotFoundHints): string;
 /**
  * 与桥通信的传输层。
  *
@@ -75,10 +121,21 @@ export declare class BridgeTransport {
     private readonly invalidate?;
     private readonly token?;
     private readonly timeoutMs;
+    private readonly notFoundHints;
+    private readonly explicitBaseUrl?;
     constructor(options: BridgeTransportOptions);
     private get fetch();
     /** 请求头（鉴权令牌 + JSON 协商）。 */
     private buildHeaders;
+    /**
+     * 组装网络失败时的文案。
+     *
+     * 显式 `baseUrl` **不探测、不回退**（见 `src/discovery.ts`），
+     * 所以「这个地址上没有桥」只有等**真正发请求失败**时才知道——
+     * 这时必须说清「配置的地址 X 上没有桥」并给出下一步，
+     * 而不是把 `ECONNREFUSED` 之类的底层细节甩给用户当主文案。
+     */
+    private buildNetworkFailureMessage;
     /**
      * 调用一个后端命令。
      *

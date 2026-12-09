@@ -49,6 +49,49 @@ Because the bridge dispatches into the app's **own** command handlers, every cli
 equivalent to clicking in the desktop window: switching a node really switches the kernel, saving
 config really persists it.
 
+## Minimal example (three steps)
+
+**1. Rust: register the plugin and start the bridge**
+
+```rust
+// src-tauri/src/lib.rs
+tauri::Builder::default()
+    .plugin(tauri_plugin_web_dev_bridge::Builder::new().build())
+    .setup(|app| {
+        tauri_plugin_web_dev_bridge::start(app)?;
+        Ok(())
+    })
+    .run(tauri::generate_context!())
+```
+
+**2. Frontend: install the shim before mounting**
+
+```ts
+// src/main.ts
+import { installWebDevBridge } from 'tauri-plugin-web-dev-bridge'
+
+installWebDevBridge()
+```
+
+**3. Run it**
+
+```bash
+pnpm tauri dev
+```
+
+Then open your Vite dev server URL (Vite's default is `http://localhost:5173`) in a
+**regular browser** — the page now works like it does in the desktop window, with real data.
+
+> **Do you need the Vite plugin?** By default **no**.
+> The Rust side listens on `6222` and the frontend probes that port as a fallback;
+> only when `6222` is **taken** (the bridge then falls back to a random port) do you need
+> `webDevBridgeVitePlugin()` in `vite.config.ts`
+> (see [step 3](#3-let-the-dev-server-discover-the-bridge-port-optional)).
+>
+> **This holds only while token verification is off** — with `require_token(true)` the
+> frontend needs the token from the descriptor file, and the token is only reachable
+> through the Vite discovery route (or by passing `installWebDevBridge({ token })` explicitly).
+
 ## How it is possible
 
 Tauri v2 exposes two APIs publicly:
@@ -108,18 +151,16 @@ npm i "git+https://github.com/xinggaoya/tauri-plugin-web-dev-bridge.git#v0.2.0"
 
 ## Usage
 
+> **The minimal path is step 1 + step 2 + step 4.**
+> Step 3 is an **optional extra** — only needed when the default port is taken.
+
 ### 1. Register the plugin and start it from your `setup` hook
 
 ```rust
 tauri::Builder::default()
     .plugin(tauri_plugin_web_dev_bridge::Builder::new().build())
     .setup(|app| {
-        // The bridge needs `App<Wry>` for `invoke_key`, which Tauri only exposes on the
-        // desktop runtime — and at this point the window/webview already exists.
-        match tauri_plugin_web_dev_bridge::start(app)? {
-            None => log::info!("web-dev-bridge is disabled"),
-            Some(handle) => log::info!("web-dev-bridge is up: {}", handle.url),
-        }
+        tauri_plugin_web_dev_bridge::start(app)?;
         Ok(())
     })
     .run(tauri::generate_context!())
@@ -128,11 +169,22 @@ tauri::Builder::default()
 `start()` returns `Result<Option<BridgeHandle>, BridgeError>`:
 
 - `Ok(None)` — the bridge is disabled (the default in release builds);
-- `Ok(Some(handle))` — started; `handle` carries `port` / `url` / `token` / `descriptor_path`;
+- `Ok(Some(handle))` — started (`handle` carries `port` / `url` / `token` / `descriptor_path`);
 - `Err(error)` — plugin not registered / already started / bind failed / descriptor write failed.
 
-> The v0.1.x form `start(app)?;` **still compiles**, but you can no longer reach the port and
-> the token. Use the `match` form above when you need them.
+**Only when you need the port or the URL**, use the `if let` form:
+
+```rust
+.setup(|app| {
+    if let Some(handle) = tauri_plugin_web_dev_bridge::start(app)? {
+        log::info!("web-dev-bridge is up: {} (port {})", handle.url, handle.port);
+    }
+    Ok(())
+})
+```
+
+> The port and URL are also printed in the startup log (together with a copy-pasteable
+> `curl` example), so **most projects never need that line**.
 
 ### 2. Install the shim before mounting
 
@@ -142,11 +194,15 @@ import { installWebDevBridge } from 'tauri-plugin-web-dev-bridge'
 installWebDevBridge() // no-op inside Tauri
 ```
 
-### 3. Let the dev server discover the bridge port
+### 3. Let the dev server discover the bridge port (optional)
 
-The Rust side prefers port `6222` and falls back to a random port when it is taken. It records
-`{ port, pid, url, token, app, startedAt }` in `<temp dir>/tauri-web-dev-bridge.json`; the Vite
-plugin exposes that file as same-origin JSON so the frontend can find the bridge with zero configuration:
+The Rust side prefers port `6222` and the frontend probes it as a fallback —
+so **by default this step is redundant and you do NOT need the Vite plugin**.
+
+The Vite plugin is **only needed when the default port is taken**: the Rust side then falls back to a
+random port, and the frontend can only learn the real port through the same-origin discovery route.
+The Rust side records `{ port, pid, url, token, app, startedAt }` in
+`<temp dir>/tauri-web-dev-bridge.json`, and the Vite plugin exposes that file as same-origin JSON:
 
 ```ts
 import { webDevBridgeVitePlugin } from 'tauri-plugin-web-dev-bridge/vite'
@@ -156,13 +212,20 @@ export default defineConfig({
 })
 ```
 
+> **What happens without the Vite plugin?**
+> The frontend skips the discovery route and probes `6222` directly.
+> That works whenever the bridge got the default port; when the bridge fell back to a random
+> port the browser reports "bridge not found" and tells you to register
+> `webDevBridgeVitePlugin()`.
+
 ### 4. Run it
 
 ```bash
 pnpm tauri dev
 ```
 
-Then open the Vite dev server URL (e.g. `http://localhost:6221`) in a **regular browser**.
+Then open your Vite dev server URL (Vite's default is `http://localhost:5173`) in a
+**regular browser**.
 
 ## API
 
@@ -180,22 +243,27 @@ Then open the Vite dev server URL (e.g. `http://localhost:6221`) in a **regular 
 
 ### Frontend: `installWebDevBridge(options?)`
 
-| Option | Default | Purpose |
-| --- | --- | --- |
-| `baseUrl` | – | Explicit bridge base URL |
-| `port` | – | Explicit bridge port (a failed probe does **not** fall back) |
-| `windowLabel` | `"main"` | Label reported by `Window.getCurrent()` |
-| `webviewLabel` | same as `windowLabel` | Webview label carrying the IPC |
-| `events` | `true` | Subscribe to the event stream |
-| `eventPollIntervalMs` | `1000` | Event polling interval |
-| `discoveryRoute` | `/__tauri_dev_bridge__/info` | Same-origin discovery route |
-| `fallbackPort` | `6222` | Fallback probe port |
-| `timeoutMs` | `15000` | How long to wait for the bridge |
-| `probeTimeoutMs` | `5000` | `/health` probe timeout |
-| `invokeTimeoutMs` | `35000` | Per-command timeout |
-| `token` | descriptor's `token` | Explicit auth token |
+**Every option has a sensible default — you can leave all of them unset.**
+The "When needed" column says **when** you would actually touch one:
+
+| Option | Default | Purpose | When needed |
+| --- | --- | --- | --- |
+| `baseUrl` | – | Explicit bridge base URL | Usually leave unset. Only when the bridge is not on the default port and you don't want auto-discovery |
+| `port` | – | Explicit bridge port (a failed probe does **not** fall back) | Usually leave unset. Same; an explicit port never falls back |
+| `windowLabel` | `"main"` | Label reported by `Window.getCurrent()` | Usually leave unset. Only when the IPC-carrying window is not named `main` |
+| `webviewLabel` | same as `windowLabel` | Webview label carrying the IPC | Usually leave unset. Same |
+| `events` | `true` | Subscribe to the event stream | Usually leave unset. Only to switch event subscription off entirely |
+| `eventPollIntervalMs` | `1000` | Event polling interval | Usually leave unset. Only to poll faster with a high event volume |
+| `discoveryRoute` | `/__tauri_dev_bridge__/info` | Same-origin discovery route | Usually leave unset. Only with a custom discovery middleware / route |
+| `fallbackPort` | `6222` | Fallback probe port | Usually leave unset. Only when the bridge runs on a fixed port other than `6222` |
+| `timeoutMs` | `15000` | How long to wait for the bridge | Usually leave unset. Only when the desktop app starts very slowly |
+| `probeTimeoutMs` | `5000` | `/health` probe timeout | Usually leave unset. Only when probes time out (slow machine / container) |
+| `invokeTimeoutMs` | `35000` | Per-command timeout | Usually leave unset. Only when backend commands are very slow |
+| `token` | descriptor's `token` | Explicit auth token | Usually leave unset. Only with the token check on and no descriptor file reachable |
 
 ## HTTP API
+
+The bridge's HTTP interface is a first-class citizen — you can drive it with `curl`.
 
 **No token is required by default** (`Builder::require_token(true)` turns the check on),
 so `curl` works out of the box:
@@ -213,6 +281,8 @@ curl -X POST "$URL/invoke" \
 curl "$URL/events?client=my-client&since=0"
 curl -N "$URL/events/stream?client=my-client"
 ```
+
+> The startup log prints a **copy-pasteable** `curl` example (with the real port).
 
 **With the token check enabled** (`Builder::require_token(true)`), every call must carry
 `X-Bridge-Token`, otherwise the bridge answers `401 unauthorized`. The token lives in the

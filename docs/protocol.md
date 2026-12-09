@@ -590,9 +590,29 @@ Rust 侧还有一层**兜底校验**：
 pub fn start(app: &mut App<Wry>) -> Result<Option<BridgeHandle>, BridgeError>;
 ```
 
+**主路径（一行就够）**：
+
+```rust
+.setup(|app| {
+    tauri_plugin_web_dev_bridge::start(app)?;
+    Ok(())
+})
+```
+
 - `Ok(None)`：**桥被禁用**（`Builder::enabled(false)`）；
 - `Ok(Some(handle))`：启动成功；
 - `Err(error)`：启动失败（四类，见下）。
+
+**只有需要知道端口 / 地址时**才改用 `if let` 形式：
+
+```rust
+.setup(|app| {
+    if let Some(handle) = tauri_plugin_web_dev_bridge::start(app)? {
+        log::info!("web-dev-bridge 已启动：{}（端口 {}）", handle.url, handle.port);
+    }
+    Ok(())
+})
+```
 
 监听套接字在 `start()` 内**同步**绑定（`std::net::TcpListener::bind` → `tokio::net::TcpListener::from_std`）：
 绑定失败或描述文件写失败**直接**从 `start()` 返回 `Err`，不会拖到后台任务里才失败
@@ -640,21 +660,27 @@ v0.1.x 的写法仍然能编译（`start()` 的返回值被 `?` 丢弃），但*
 })
 ```
 
-v0.2 的写法：
+v0.2 的**主路径**（推荐，绝大多数项目用这个就行）：
+
+```rust
+// ✅ 主路径：一行
+.setup(|app| {
+    tauri_plugin_web_dev_bridge::start(app)?;
+    Ok(())
+})
+```
+
+**需要端口 / 地址时**（可选）：
 
 ```rust
 .setup(|app| {
-    match tauri_plugin_web_dev_bridge::start(app)? {
-        // 桥被禁用（release 构建默认如此）
-        None => log::info!("web-dev-bridge 已禁用"),
-        Some(handle) => {
-            log::info!(
-                "web-dev-bridge 已启动：{}（令牌见 {}）",
-                handle.url,
-                handle.descriptor_path.display()
-            );
-            // 需要端口/令牌时用 handle.port / handle.token
-        }
+    if let Some(handle) = tauri_plugin_web_dev_bridge::start(app)? {
+        log::info!(
+            "web-dev-bridge 已启动：{}（令牌见 {}）",
+            handle.url,
+            handle.descriptor_path.display()
+        );
+        // 需要端口/令牌时用 handle.port / handle.token
     }
     Ok(())
 })
@@ -665,16 +691,16 @@ v0.2 的写法：
 ## 9. 用 `curl` 调试
 
 **默认配置（`require_token(false)`）不需要令牌**——直接调就行。
-令牌在**描述文件**里，不在命令行上；**只有开启令牌校验时**才需要先取令牌。
+令牌在**描述文件**里，不在命令行上；**只有开启令牌校验时**才需要先取令牌
+（见 [§9.2](#92-启用了令牌校验时require_tokentrue)）。
 
-### 9.1 macOS / Linux / Git Bash
+### 9.1 macOS / Linux / Git Bash（默认配置：不需要令牌）
 
 ```bash
 # 描述文件路径（环境变量优先）
 DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
 
-# 取端口与地址
-PORT=$(jq -r .port "$DESC")
+# 取地址（端口可能是系统随机分配的）
 URL=$(jq -r .url "$DESC")
 
 # 探活（永远免令牌）
@@ -692,8 +718,11 @@ curl "$URL/events?client=my-client&since=0"
 curl -N "$URL/events/stream?client=my-client"
 ```
 
-**开启令牌校验后**（`Builder::require_token(true)`），上面每一条都要多带一个头，
-否则返回 `401 {"ok":false,"error":"unauthorized"}`：
+### 9.2 启用了令牌校验时（`require_token(true)`）
+
+`Builder::require_token(true)` 开启后，上面每一条都要多带一个头，
+否则返回 `401 {"ok":false,"error":"unauthorized"}`。
+**取令牌的步骤只在这个小节里需要**：
 
 ```bash
 # 令牌在描述文件里
@@ -712,9 +741,9 @@ curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
 >
 > ```bash
 > DESC="${WEB_DEV_BRIDGE_DESCRIPTOR:-${TMPDIR:-${TEMP:-/tmp}}/tauri-web-dev-bridge.json}"
+> URL=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).url)" "$DESC")
+> # 仅「启用了令牌校验」时才需要这一行：
 > TOKEN=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).token)" "$DESC")
-> PORT=$(node -e "console.log(JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).port)" "$DESC")
-> URL="http://127.0.0.1:$PORT"
 > ```
 >
 > 临时目录的位置随平台而变：macOS 有 `$TMPDIR`，Windows 的 Git Bash 导出 `$TEMP`，
@@ -722,9 +751,9 @@ curl -N -H "X-Bridge-Token: $TOKEN" "$URL/events/stream?client=my-client"
 > `$TMPDIR` → `$TEMP` → `/tmp` 的顺序依次回退，三个平台都能取到文件。
 > 直接写死路径也可以（按平台选一个）：`$TMPDIR/…`（macOS）、
 > `$TEMP/…`（Windows Git Bash）、`/tmp/…`（Linux）。
-> （默认配置下连令牌都不必取；上面的命令是给「开启令牌校验」用的。）
+> （默认配置下连令牌都不必取；上面的令牌命令是给「启用了令牌校验」用的。）
 
-### 9.2 PowerShell
+### 9.3 PowerShell
 
 ```powershell
 $desc = if ($env:WEB_DEV_BRIDGE_DESCRIPTOR) {
