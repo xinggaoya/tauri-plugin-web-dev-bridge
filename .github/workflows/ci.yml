@@ -69,8 +69,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 注意：`uses:` 里**不能**用 `matrix` 上下文（GitHub 只允许 `github` / `needs`），
+      # 否则整个工作流解析失败、run 会在 0 秒内直接判为「workflow file issue」。
+      # 因此 action 引用固定为 `@stable`，具体版本走它的 `toolchain` 输入。
       - name: 安装 Rust ${{ matrix.toolchain }}
-        uses: dtolnay/rust-toolchain@${{ matrix.toolchain }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ matrix.toolchain }}
 
       - name: 缓存 cargo 产物
         uses: Swatinem/rust-cache@v2
