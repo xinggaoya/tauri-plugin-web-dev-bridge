@@ -33,6 +33,10 @@ v0.2 的主题是**加固**：把桥从一个「本地玩具」变成一个**有
 完整的协议契约见 [docs/protocol.md](./docs/protocol.md)，
 兼容矩阵见 [docs/compatibility.md](./docs/compatibility.md)。
 
+> **实测**：v0.2.0 已在真实 Tauri 应用（[sing-box-windows](https://github.com/xinggaoya/sing-box-windows)）
+> 上完成端到端验证——普通浏览器打开 vite dev server 后，无需改动任何业务代码即可调用真实命令
+> （真实配置 / 真实订阅 / 真实内核状态），并持续收到真实事件流。
+
 ### 新增
 
 - **鉴权**：
