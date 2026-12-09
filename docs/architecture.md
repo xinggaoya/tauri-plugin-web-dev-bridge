@@ -148,6 +148,10 @@ Rust 侧优先监听 `6222`，但端口被占用时会退化为系统随机端�
 因此桥拿到默认端口时，**不注册 vite 插件也能零配置连上**。
 描述文件（与 vite 插件）只在「默认端口被占用、Rust 侧用了随机端口」时才成为必需。
 
+> **例外**：这一条以「未开启令牌校验」为前提。若用 `Builder::require_token(true)` 开启令牌校验，
+> 前端必须拿到描述文件里的令牌（令牌只在同源发现路由里下发，`/health` 不返回令牌），
+> 此时**必须**注册 vite 插件，或手动 `installWebDevBridge({ token })`。
+
 解法是 Rust 侧把 `{ port, pid, url, token, app, startedAt }` 写到
 `<temp>/tauri-web-dev-bridge.json`，Vite 插件以**同源 JSON** 暴露该文件。这样：
 

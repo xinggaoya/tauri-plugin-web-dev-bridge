@@ -13,6 +13,8 @@
   - **vite 插件变成可选步骤**：Rust 侧默认监听 `6222`，前端会兜底探测该端口，
     因此**不注册 `webDevBridgeVitePlugin()` 也能零配置连上**；
     只有当 `6222` 被占用、Rust 侧退化为随机端口时才需要注册它。
+    （例外：开启 `require_token(true)` 时前端必须拿到描述文件里的令牌，
+    此时仍需注册 vite 插件或手动传入 `token`。）
   - **Rust 用法主路径改为一行**：`setup(|app| { start(app)?; Ok(()) })`；
     只有需要知道端口 / 地址时才改用 `if let Some(handle) = start(app)? { … }`。
   - **README 首屏新增「最小可用示例（三步）」**——Rust 注册 + 前端一行 + `pnpm tauri dev`。

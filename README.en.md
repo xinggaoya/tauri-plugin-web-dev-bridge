@@ -201,6 +201,12 @@ so **by default this step is redundant and you do NOT need the Vite plugin**.
 
 The Vite plugin is **only needed when the default port is taken**: the Rust side then falls back to a
 random port, and the frontend can only learn the real port through the same-origin discovery route.
+
+> **Exception**: the above assumes token verification is **off**. With `Builder::require_token(true)`
+> the frontend must obtain the token from the descriptor file (tokens are only served by the
+> same-origin discovery route — `/health` never returns one), so the Vite plugin **is** needed, or
+> pass the token explicitly via `installWebDevBridge({ token })`.
+
 The Rust side records `{ port, pid, url, token, app, startedAt }` in
 `<temp dir>/tauri-web-dev-bridge.json`, and the Vite plugin exposes that file as same-origin JSON:
 
